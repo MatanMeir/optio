@@ -179,13 +179,19 @@ export async function onSubtaskComplete(subtaskId: string) {
 
   // All blocking subtasks are done — check if parent should auto-advance
   if (parent.state === "pr_opened") {
+    const { followUpReview, requestsChanges } = await import("./review-follow-up.js");
+    if (subtask.taskType === "review") {
+      await followUpReview(subtask.id).catch((err) =>
+        logger.warn({ err, taskId: parent.id }, "Failed to follow up the review"),
+      );
+    }
     // Check if review approved
     const reviewSubtasks = await db
       .select()
       .from(tasks)
       .where(and(eq(tasks.parentTaskId, parent.id), eq(tasks.taskType, "review")));
 
-    const anyApproved = reviewSubtasks.some((r) => r.state === "completed");
+    const anyApproved = reviewSubtasks.some((r) => r.state === "completed" && !requestsChanges(r));
 
     if (anyApproved && parent.prUrl) {
       logger.info({ taskId: parent.id }, "All blocking subtasks complete, review approved");

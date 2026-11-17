@@ -562,6 +562,56 @@ describe("subtask-service", () => {
       );
     });
 
+    it("does not count a review that asked for changes as an approval", async () => {
+      vi.mocked(taskService.getTask)
+        .mockResolvedValueOnce({ id: "review-1", parentTaskId: "parent-1" } as any)
+        .mockResolvedValueOnce({
+          id: "parent-1",
+          state: "pr_opened",
+          prUrl: "https://github.com/owner/repo/pull/42",
+          repoUrl: "https://github.com/owner/repo",
+        } as any);
+      let selectCallCount = 0;
+      (db.select as any) = vi.fn().mockImplementation(() => ({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockImplementation(() => {
+            selectCallCount++;
+            if (selectCallCount === 1) {
+              return Promise.resolve([{ id: "review-1", state: "completed", blocksParent: true }]);
+            }
+            if (selectCallCount === 2) {
+              return Promise.resolve([
+                {
+                  id: "review-1",
+                  state: "completed",
+                  taskType: "review",
+                  metadata: { reviewVerdict: { verdict: "request_changes" } },
+                },
+              ]);
+            }
+            if (selectCallCount === 3) return Promise.resolve([]);
+            if (selectCallCount === 4) return Promise.resolve([{ autoMerge: true }]);
+            return Promise.resolve([]);
+          }),
+        }),
+      }));
+      vi.doMock("./github-token-service.js", () => ({
+        getGitHubToken: vi.fn().mockResolvedValue("gh-token-123"),
+      }));
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+      globalThis.fetch = mockFetch;
+
+      await onSubtaskComplete("review-1");
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(taskService.transitionTask).not.toHaveBeenCalledWith(
+        "parent-1",
+        "completed",
+        "auto_merged",
+        expect.anything(),
+      );
+    });
+
     it("logs warning when auto-merge fails", async () => {
       vi.mocked(taskService.getTask)
         .mockResolvedValueOnce({

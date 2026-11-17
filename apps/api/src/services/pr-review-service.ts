@@ -787,7 +787,7 @@ export async function parseReviewOutput(runId: string, draftFile = ""): Promise<
   }
 }
 
-function extractVerdictJson(
+export function extractVerdictJson(
   content: string,
 ): { verdict?: string; summary?: string; fileComments?: unknown } | null {
   const patterns = [
@@ -828,12 +828,7 @@ export async function submitReview(
     server: !userId,
   });
 
-  const eventMap: Record<string, "APPROVE" | "REQUEST_CHANGES" | "COMMENT"> = {
-    approve: "APPROVE",
-    request_changes: "REQUEST_CHANGES",
-    comment: "COMMENT",
-  };
-  const event = eventMap[review.verdict ?? "comment"] ?? "COMMENT";
+  const event = "COMMENT" as const;
 
   const comments = (review.fileComments ?? [])
     .filter((c) => c.path && c.body)

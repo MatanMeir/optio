@@ -3,6 +3,7 @@ import {
   builtinPromptTemplates,
   resolveRepoPlatform,
   REVIEW_TASK_FILE_PATH,
+  PR_REVIEW_OUTPUT_PATH,
   renderPromptTemplate,
   shellSafeTitle,
   parsePrUrl,
@@ -149,6 +150,7 @@ export async function launchReview(parentTaskId: string): Promise<string> {
   const renderedPrompt = renderPromptTemplate(reviewTemplate, {
     PR_NUMBER: String(prNumber),
     TASK_FILE: REVIEW_TASK_FILE_PATH,
+    OUTPUT_PATH: PR_REVIEW_OUTPUT_PATH,
     REPO_NAME: repoName,
     TASK_TITLE: shellSafeTitle(parentTask.title),
     TEST_COMMAND: repoConfig?.testCommand ?? "",

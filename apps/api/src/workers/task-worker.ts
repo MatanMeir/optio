@@ -58,6 +58,7 @@ import {
   endRunJob,
   onStreamError,
   readRunStderr,
+  readReviewDraft,
   recordRunStarted,
   removeRunDirectory,
   runAttachJob,
@@ -462,9 +463,20 @@ export function startTaskWorker() {
           ...trace.promptVars,
         });
 
+        const { fetchTaskTicketImages } = await import("../services/ticket-sync-service.js");
+        const ticketImages = reviewOverride ? [] : await fetchTaskTicketImages(task);
+        let taskBody = task.prompt;
+        for (const image of ticketImages) {
+          taskBody = taskBody
+            .split(image.sourceUrl)
+            .join(`${repoPool.TICKET_IMAGES_DIR}/${image.name}`);
+        }
+        if (ticketImages.length > 0) {
+          taskBody += `\n\nThe ticket's images are saved in \`${repoPool.TICKET_IMAGES_DIR}/\` (${ticketImages.map((i) => i.name).join(", ")}). Open them to see them.`;
+        }
         const taskFileContent = renderTaskFile({
           taskTitle: task.title,
-          taskBody: task.prompt,
+          taskBody,
           taskId: task.id,
           ticketSource: task.ticketSource ?? undefined,
           ticketUrl: (task.metadata as any)?.ticketUrl,
@@ -792,6 +804,7 @@ export function startTaskWorker() {
             task.agentType === "claude-code"
               ? buildInitialClaudeStreamMessage(allEnv.OPTIO_PROMPT ?? "")
               : "",
+          ticketImages,
         });
         slotHeld = true;
         if (started.output.trim()) {
@@ -1235,6 +1248,10 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     await repoPool.updateWorktreeState(taskId, "preserved");
     await taskService.transitionTask(taskId, TaskState.PR_OPENED, "pr_detected", detectedPrUrl);
     log.info({ prUrl: detectedPrUrl }, "PR opened");
+    const { reviewAgainAfterFix } = await import("../services/review-follow-up.js");
+    await reviewAgainAfterFix(taskId).catch((err) =>
+      log.warn({ err }, "Failed to launch re-review"),
+    );
   } else if (outcomeKind === "success") {
     // External PR reviews no longer run here — they execute under
     // pr_review_runs via pr-review-worker.ts. Subtask reviews
@@ -1301,6 +1318,10 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
         log.warn("Repo Task completed without opening a PR — escalating to needs_attention");
       }
     } else {
+      if (isReviewTask) {
+        const { recordReviewVerdict } = await import("../services/review-follow-up.js");
+        await recordReviewVerdict(taskId, await readReviewDraft(runtime, pod.handle, taskId));
+      }
       await repoPool.updateWorktreeState(taskId, "removed");
       await taskService.transitionTask(
         taskId,

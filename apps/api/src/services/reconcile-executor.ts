@@ -572,7 +572,7 @@ interface ResumeContext {
   freshSession: boolean;
 }
 
-function buildResumeContext(
+export function buildResumeContext(
   reason: "ci_failure" | "conflicts" | "review",
   ctx: { prLabel: string; reviewComments: string } & Partial<ResumeFacts>,
 ): ResumeContext {

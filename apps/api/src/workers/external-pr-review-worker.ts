@@ -41,6 +41,13 @@ const externalPrReviewQueue = new Queue("external-pr-review", {
 
 type Filters = NonNullable<(typeof repos.$inferSelect)["externalReviewFilters"]>;
 
+const maxAgeDays = parseIntEnv("OPTIO_EXTERNAL_REVIEW_MAX_AGE_DAYS", 0);
+
+function isOlderThanMaxAge(createdAt: string | undefined): boolean {
+  if (maxAgeDays <= 0 || !createdAt) return false;
+  return Date.now() - Date.parse(createdAt) > maxAgeDays * 24 * 60 * 60 * 1000;
+}
+
 function passesFilters(
   pr: { draft: boolean; author: string | null; labels: string[] },
   filters: Filters | null,
@@ -129,6 +136,7 @@ export async function sweepExternalPrs(): Promise<void> {
       const filters = repo.externalReviewFilters ?? null;
 
       for (const pr of prs) {
+        if (isOlderThanMaxAge(pr.createdAt)) continue;
         try {
           const existing = byUrl.get(pr.url);
 

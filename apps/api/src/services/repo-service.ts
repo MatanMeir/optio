@@ -147,8 +147,11 @@ export async function getRepoByUrl(
     .select()
     .from(repos)
     .where(and(...conditions));
-  if (!repo) return null;
-  return decryptRepoRow(repo);
+  if (repo) return decryptRepoRow(repo);
+  if (workspaceId) return null;
+  // A repo that lives in exactly one other workspace is still unambiguous.
+  const matches = await db.select().from(repos).where(eq(repos.repoUrl, normalized));
+  return matches.length === 1 ? decryptRepoRow(matches[0]) : null;
 }
 
 export async function createRepo(data: {

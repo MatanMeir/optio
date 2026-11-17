@@ -134,6 +134,40 @@ describe("repo-service", () => {
       const result = await getRepoByUrl("https://github.com/o/nonexistent");
       expect(result).toBeNull();
     });
+
+    function mockLookups(...results: unknown[][]) {
+      const where = vi.fn();
+      for (const r of results) where.mockResolvedValueOnce(r);
+      (db.select as any) = vi.fn().mockReturnValue({ from: vi.fn().mockReturnValue({ where }) });
+    }
+
+    it("without a workspace, finds a repo that lives only in a non-default workspace", async () => {
+      const repo = { id: "r-1", repoUrl: "https://github.com/o/r", workspaceId: "ws-team" };
+      mockLookups([{ id: "ws-default" }], [], [], [repo]);
+
+      expect(await getRepoByUrl("https://github.com/o/r")).toMatchObject(repo);
+    });
+
+    it("without a workspace, does not pick between workspaces that share a repo URL", async () => {
+      mockLookups(
+        [{ id: "ws-default" }],
+        [],
+        [],
+        [
+          { id: "r-1", workspaceId: "ws-a" },
+          { id: "r-2", workspaceId: "ws-b" },
+        ],
+      );
+
+      expect(await getRepoByUrl("https://github.com/o/r")).toBeNull();
+    });
+
+    it("with a workspace, does not look in other workspaces", async () => {
+      mockLookups([]);
+
+      expect(await getRepoByUrl("https://github.com/o/r", "ws-1")).toBeNull();
+      expect(db.select).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("createRepo", () => {

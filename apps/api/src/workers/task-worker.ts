@@ -1316,6 +1316,8 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
             "The work may need to be committed and pushed manually, or the agent can be restarted to open a PR.",
         );
         log.warn("Repo Task completed without opening a PR — escalating to needs_attention");
+        const { askOnTicket } = await import("../services/ticket-sync-service.js");
+        await askOnTicket(taskId, result.finalMessage ?? result.summary ?? "");
       }
     } else {
       if (isReviewTask) {

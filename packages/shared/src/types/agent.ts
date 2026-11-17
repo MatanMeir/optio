@@ -87,6 +87,7 @@ export interface AgentResult {
   success: boolean;
   prUrl?: string;
   summary?: string;
+  finalMessage?: string;
   error?: string;
   costUsd?: number;
   inputTokens?: number;

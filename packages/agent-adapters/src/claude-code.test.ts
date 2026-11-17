@@ -287,6 +287,14 @@ describe("ClaudeCodeAdapter", () => {
       expect(result.costUsd).toBe(0.0534);
     });
 
+    it("keeps the whole final message while the summary is cut", () => {
+      const report = `Not a simple task. ${"x".repeat(3000)} 7. Open questions`;
+      const logs = JSON.stringify({ type: "result", is_error: false, result: report });
+      const result = adapter.parseResult(0, logs);
+      expect(result.summary).toHaveLength(2001);
+      expect(result.finalMessage).toBe(report);
+    });
+
     it("uses the LAST result event's cost on a multi-turn run, not the first (issue #541)", () => {
       // With --input-format stream-json each mid-task user message produces its
       // own result event whose total_cost_usd is cumulative for the process.

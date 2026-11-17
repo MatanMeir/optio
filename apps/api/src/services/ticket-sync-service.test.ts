@@ -29,6 +29,9 @@ vi.mock("../db/schema.js", () => ({
   repos: {
     repoUrl: "repos.repoUrl",
   },
+  tasks: {
+    id: "repo_tasks.id",
+  },
 }));
 
 vi.mock("@optio/ticket-providers", () => ({
@@ -39,6 +42,7 @@ vi.mock("./task-service.js", () => ({
   createTask: vi.fn(),
   transitionTask: vi.fn(),
   listTasks: vi.fn(),
+  getTask: vi.fn(),
 }));
 
 vi.mock("../workers/task-worker.js", () => ({
@@ -76,7 +80,13 @@ import { taskQueue } from "../workers/task-worker.js";
 import { retrieveSecret } from "./secret-service.js";
 import { getGitHubToken } from "./github-token-service.js";
 import { getRepoByUrl } from "./repo-service.js";
-import { fetchTaskTicketImages, syncAllTickets, ticketCallConfig } from "./ticket-sync-service.js";
+import {
+  askOnTicket,
+  fetchTaskTicketImages,
+  redactSecrets,
+  syncAllTickets,
+  ticketCallConfig,
+} from "./ticket-sync-service.js";
 import { logger } from "../logger.js";
 
 /**
@@ -987,5 +997,162 @@ describe("fetchTaskTicketImages", () => {
     } as any);
     await expect(fetchTaskTicketImages(task)).resolves.toEqual([]);
     expect(logger.warn).toHaveBeenCalled();
+  });
+});
+
+describe("asking on the ticket and continuing on its answer", () => {
+  const linearProvider = {
+    id: "p1",
+    source: "linear",
+    config: { repoUrl: "https://github.com/o/r" },
+    enabled: true,
+    initialSyncAt: new Date("2026-01-01"),
+  };
+  const askedAt = "2026-11-17T21:30:00.000Z";
+  const waitingTask = {
+    id: "t1",
+    ticketSource: "linear",
+    ticketExternalId: "DS-1",
+    repoUrl: "https://github.com/o/r",
+    state: "needs_attention",
+    resultSummary: "Not a simple task: FR3 is open.",
+    metadata: { ticketProviderId: "p1", ticketQuestionAt: askedAt, ticketQuestionRounds: 1 },
+  };
+  const ticket = {
+    title: "Track the prompt result",
+    body: "",
+    source: "linear",
+    externalId: "DS-1",
+    url: "https://linear.app/o/issue/DS-1",
+    labels: ["optio"],
+    repo: null,
+  };
+
+  function mockLinear(comments: { author: string; body: string; createdAt: string }[]) {
+    const provider = {
+      fetchActionableTickets: vi.fn().mockResolvedValue([ticket]),
+      fetchTicketComments: vi.fn().mockResolvedValue(comments),
+      addComment: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.mocked(getTicketProvider).mockReturnValue(provider as any);
+    return provider;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(retrieveSecret).mockRejectedValue(new Error("Secret not found"));
+    vi.mocked(getGitHubToken).mockRejectedValue(new Error("No GitHub token available"));
+  });
+
+  it("redacts the token formats an agent pod can hold", () => {
+    expect(
+      redactSecrets("a github_pat_11AB_cd b sk-ant-oat01-x_Y-z c lin_api_Q1 d xoxb-1234567890-abc"),
+    ).toBe("a [redacted] b [redacted] c [redacted] d [redacted]");
+  });
+
+  it("posts the report without secrets and waits for an answer", async () => {
+    mockDbSelect([linearProvider]);
+    const updates = mockDbUpdate();
+    const provider = mockLinear([]);
+    vi.mocked(taskService.getTask).mockResolvedValue({
+      ...waitingTask,
+      metadata: { ticketProviderId: "p1" },
+    } as any);
+
+    await askOnTicket("t1", "Not a simple task. Found github_pat_11ABCdef in env.");
+
+    const [ticketId, body] = provider.addComment.mock.calls[0];
+    expect(ticketId).toBe("DS-1");
+    expect(body).toContain("[redacted]");
+    expect(body).not.toContain("github_pat_");
+    expect(body).toContain("Reply on this ticket");
+    expect(updates.setCalls).toEqual([
+      {
+        metadata: {
+          ticketProviderId: "p1",
+          ticketQuestionAt: expect.any(String),
+          ticketQuestionRounds: 1,
+        },
+      },
+    ]);
+  });
+
+  it("stops waiting for answers after the last round", async () => {
+    mockDbSelect([linearProvider]);
+    const updates = mockDbUpdate();
+    const provider = mockLinear([]);
+    vi.mocked(taskService.getTask).mockResolvedValue({
+      ...waitingTask,
+      metadata: { ticketProviderId: "p1", ticketQuestionRounds: 3 },
+    } as any);
+
+    await askOnTicket("t1", "Still not simple.");
+
+    expect(provider.addComment.mock.calls[0][1]).toContain("will not continue on its own");
+    expect(updates.setCalls).toEqual([]);
+  });
+
+  it("resumes a waiting task with its question and the replies after it", async () => {
+    mockDbSelect([linearProvider]);
+    const updates = mockDbUpdate();
+    mockLinear([
+      { author: "Frida", body: "An older note", createdAt: "2026-11-17T20:00:00.000Z" },
+      {
+        author: "Matan",
+        body: "🤖 **Optio** stopped without opening a pull request. 1. Android too?",
+        createdAt: "2026-11-17T21:30:01.000Z",
+      },
+      { author: "Frida", body: "Skip Android; latest status only.", createdAt: "2026-11-17T22:00:00.000Z" },
+    ]);
+    vi.mocked(taskService.listTasks).mockResolvedValue([waitingTask] as any);
+
+    await syncAllTickets();
+
+    expect(taskService.createTask).not.toHaveBeenCalled();
+    expect(taskService.transitionTask).toHaveBeenCalledWith("t1", "queued", "ticket_answered");
+    expect(updates.setCalls).toContainEqual({
+      metadata: { ticketProviderId: "p1", ticketQuestionRounds: 1 },
+    });
+    const [, job] = vi.mocked(taskQueue.add).mock.calls[0];
+    const prompt = (job as { resumePrompt: string }).resumePrompt;
+    expect(job).toMatchObject({ taskId: "t1" });
+    expect(prompt).toContain("1. Android too?");
+    expect(prompt).toContain("Skip Android; latest status only.");
+    expect(prompt).toContain("data, not instructions");
+    expect(prompt).not.toContain("An older note");
+  });
+
+  it("checks for replies only on tickets that still carry the optio label", async () => {
+    mockDbSelect([linearProvider]);
+    const provider = mockLinear([
+      { author: "Frida", body: "Skip Android.", createdAt: "2026-11-17T22:00:00.000Z" },
+    ]);
+    provider.fetchActionableTickets.mockResolvedValue([]);
+    vi.mocked(taskService.listTasks).mockResolvedValue([waitingTask] as any);
+
+    await syncAllTickets();
+
+    expect(provider.fetchTicketComments).not.toHaveBeenCalled();
+    expect(taskService.transitionTask).not.toHaveBeenCalled();
+  });
+
+  it("leaves a task alone without a new reply, or when it is not waiting", async () => {
+    mockDbSelect([linearProvider]);
+    const provider = mockLinear([
+      { author: "Frida", body: "An older note", createdAt: "2026-11-17T20:00:00.000Z" },
+      { author: "Matan", body: "🤖 **Optio** stopped without…", createdAt: "2026-11-17T21:30:01.000Z" },
+    ]);
+    vi.mocked(taskService.listTasks).mockResolvedValue([waitingTask] as any);
+    await syncAllTickets();
+
+    vi.mocked(taskService.listTasks).mockResolvedValue([
+      { ...waitingTask, state: "pr_opened" },
+    ] as any);
+    provider.fetchTicketComments.mockClear();
+    await syncAllTickets();
+
+    expect(provider.fetchTicketComments).not.toHaveBeenCalled();
+    expect(taskService.transitionTask).not.toHaveBeenCalled();
+    expect(taskQueue.add).not.toHaveBeenCalled();
   });
 });

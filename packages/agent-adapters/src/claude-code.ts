@@ -272,6 +272,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         outputTokens: totalOutputTokens > 0 ? totalOutputTokens : undefined,
         model,
         summary,
+        finalMessage: resultText,
         error,
       };
     };

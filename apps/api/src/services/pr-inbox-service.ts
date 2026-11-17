@@ -586,7 +586,7 @@ export async function runPrQuickAction(input: {
     );
   }
   const { facts, repo } = found;
-  const { platform, ri, token } = await getGitPlatformForRepo(repo.repoUrl, {
+  const { ri, token } = await getGitPlatformForRepo(repo.repoUrl, {
     ...(actor.userId ? { userId: actor.userId } : { server: true }),
     workspaceId: actor.workspaceId,
   });
@@ -604,12 +604,7 @@ export async function runPrQuickAction(input: {
         };
       }
       case "approve":
-        await platform.submitReview(ri, facts.number, {
-          event: "APPROVE",
-          body: "",
-          ...(facts.headSha ? { commitId: facts.headSha } : {}),
-        });
-        return { message: `Approved #${facts.number}` };
+        throw new PrInboxError("Optio doesn't approve pull requests: approve it in GitHub", 403);
     }
   } catch (err) {
     if (err instanceof PrQuickActionError) throw new PrInboxError(err.message, err.status);

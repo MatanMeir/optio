@@ -153,15 +153,12 @@ async function pollPrs(): Promise<void> {
       const prData = await platform.getPullRequest(ri, prNumber).catch(() => null);
       if (!prData) continue;
 
-      const checkRuns = await platform.getCIChecks(ri, prData.headSha).catch(() => []);
       const reviewsData = await readPrReviews(platform, ri, prNumber, prData);
-      const checksStatus = determineCheckStatus(checkRuns);
       const reviewResult = determineReviewStatus(reviewsData);
-      const reviewStatus = reviewResult.status;
       let reviewComments = reviewResult.comments;
 
       // If changes requested, also fetch inline comments for context.
-      if (reviewStatus === "changes_requested") {
+      if (reviewResult.status === "changes_requested") {
         try {
           const inlineComments = await platform.getInlineComments(ri, prNumber);
           const recent = inlineComments.slice(-5);
@@ -173,20 +170,11 @@ async function pollPrs(): Promise<void> {
         } catch {}
       }
 
-      // Conflicts override the raw checks status — once we've recorded
-      // conflicts, keep that label until mergeable flips back.
-      const effectiveChecksStatus =
-        task.prChecksStatus === "conflicts" && prData.mergeable === false
-          ? "conflicts"
-          : checksStatus;
-
-      // Write all PR fields in one update. The reconciler reads these
-      // from the snapshot to decide the next action.
+      // CI and review status are left to the reconciler: it compares the live
+      // PR with the status it last recorded to fire its one-time actions.
       const updates: Record<string, unknown> = {
         prNumber,
         prState: prData.merged ? "merged" : prData.state,
-        prChecksStatus: effectiveChecksStatus,
-        prReviewStatus: reviewStatus,
         updatedAt: new Date(),
       };
       if (reviewComments) {

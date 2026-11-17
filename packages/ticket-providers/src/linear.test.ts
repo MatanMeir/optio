@@ -143,3 +143,48 @@ describe("LinearTicketProvider pagination", () => {
     );
   });
 });
+
+describe("LinearTicketProvider.fetchTicketImages", () => {
+  const upload = (id: string) => `https://uploads.linear.app/org/${id}/file`;
+  const response = (type: string, bytes: number, status = 200) =>
+    new Response(new Uint8Array(bytes), { status, headers: { "content-type": type } });
+
+  it("downloads each Linear upload with the API key and names them in order", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(response("image/png", 3))
+      .mockResolvedValueOnce(response("image/jpeg; charset=binary", 2))
+      .mockResolvedValueOnce(response("image/svg+xml", 4));
+    vi.stubGlobal("fetch", fetchMock);
+    const body = `![a](${upload("a")})\n<img src="${upload("b")}">\n![c](${upload("c")}) again ${upload("a")}`;
+
+    const images = await new LinearTicketProvider().fetchTicketImages(body, baseConfig());
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[0][0]).toBe(upload("a"));
+    expect(fetchMock.mock.calls[0][1].headers).toEqual({ Authorization: "test-key" });
+    expect(images.map((i) => [i.name, i.sourceUrl, i.data.length])).toEqual([
+      ["1.png", upload("a"), 3],
+      ["2.jpg", upload("b"), 2],
+      ["3.svg", upload("c"), 4],
+    ]);
+    vi.unstubAllGlobals();
+  });
+
+  it("leaves out failed, non-image, oversized and other-host links", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(response("image/png", 1, 403))
+      .mockResolvedValueOnce(response("text/html", 1))
+      .mockResolvedValueOnce(response("image/png", 5 * 1024 * 1024 + 1))
+      .mockRejectedValueOnce(new Error("timeout"));
+    vi.stubGlobal("fetch", fetchMock);
+    const body = ["a", "b", "c", "d"].map(upload).join(" ") + " https://example.com/x.png";
+
+    const images = await new LinearTicketProvider().fetchTicketImages(body, baseConfig());
+
+    expect(images).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    vi.unstubAllGlobals();
+  });
+});

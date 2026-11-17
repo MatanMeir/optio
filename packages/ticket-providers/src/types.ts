@@ -1,5 +1,11 @@
 import type { Ticket, TicketComment, TicketSource, TicketProviderConfig } from "@optio/shared";
 
+export interface TicketImage {
+  name: string;
+  sourceUrl: string;
+  data: Buffer;
+}
+
 export interface TicketProvider {
   readonly source: TicketSource;
 
@@ -20,6 +26,13 @@ export interface TicketProvider {
     ticketId: string,
     config: TicketProviderConfig,
   ): Promise<"open" | "in_progress" | "done" | "canceled">;
+
+  /**
+   * The images a ticket body links to that need the provider's credentials to
+   * open, downloaded so an agent without them can see the images. Best-effort:
+   * an image that can't be downloaded is left out.
+   */
+  fetchTicketImages?(body: string, config: TicketProviderConfig): Promise<TicketImage[]>;
 
   /** Update ticket state */
   updateState(

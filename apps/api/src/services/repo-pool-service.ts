@@ -783,6 +783,43 @@ async function createRepoPodViaStatefulSet(
   }
 }
 
+export const TICKET_IMAGES_DIR = ".optio/ticket-images";
+
+const taskInputsDir = (taskId: string) => `/workspace/.task-inputs/${taskId}`;
+
+/**
+ * Stages files for a task in its pod, one exec each with the bytes over
+ * stdin (the start script travels as one argument, too small for images);
+ * the start script moves them into the worktree's `TICKET_IMAGES_DIR`.
+ */
+async function stageTaskInputs(
+  handle: ContainerHandle,
+  taskId: string,
+  files: { name: string; data: Buffer }[],
+): Promise<void> {
+  const rt = getRuntime();
+  const dir = taskInputsDir(taskId);
+  for (const [i, file] of files.entries()) {
+    const path = shellQuote(`${dir}/${file.name}`);
+    const prepare = i === 0 ? `rm -rf ${shellQuote(dir)} && ` : "";
+    const session = await rt.exec(
+      handle,
+      ["bash", "-c", `${prepare}mkdir -p ${shellQuote(dir)} && cat > ${path} && echo staged`],
+      { tty: false },
+    );
+    session.stdin.end(file.data);
+    let out = "";
+    try {
+      for await (const chunk of session.stdout as AsyncIterable<Buffer | string>) {
+        out += chunk.toString();
+      }
+    } finally {
+      session.close();
+    }
+    if (!out.includes("staged")) throw new Error(`Could not stage ${file.name} for task ${taskId}`);
+  }
+}
+
 export interface TaskScriptOptions {
   /** On a same-pod retry: reset the existing worktree instead of recreating it. */
   resetWorktree?: boolean;
@@ -946,6 +983,9 @@ function taskSetupLines(
     `git config --local user.email "${gitBotIdentity().email}"`,
     `echo "${runToken}" > /workspace/tasks/${taskId}/.optio-run-token`,
     `export OPTIO_TASK_ID="${taskId}"`,
+    `if [ -d ${shellQuote(taskInputsDir(taskId))} ]; then`,
+    `  rm -rf ${TICKET_IMAGES_DIR} && mkdir -p .optio && mv ${shellQuote(taskInputsDir(taskId))} ${TICKET_IMAGES_DIR}`,
+    `fi`,
     ...WRITE_SETUP_FILES,
     ...commitTrailerHookSetup(),
     // Exclude Optio runtime files from git tracking using the local exclude file
@@ -996,7 +1036,12 @@ export async function startTaskInRepoPod(
   taskId: string,
   agentCommand: string[],
   env: Record<string, string>,
-  opts: { resetWorktree?: boolean; clearFiles?: string[]; initialStdin: string },
+  opts: {
+    resetWorktree?: boolean;
+    clearFiles?: string[];
+    initialStdin: string;
+    ticketImages?: { name: string; data: Buffer }[];
+  },
 ): Promise<RunStartResult> {
   return withSpan(
     "k8s.pod.startRun",
@@ -1021,6 +1066,7 @@ export async function startTaskInRepoPod(
           .set({ worktreeState: "active", lastPodId: pod.id, updatedAt: new Date() })
           .where(eq(tasks.id, taskId));
 
+        if (opts.ticketImages?.length) await stageTaskInputs(handle, taskId, opts.ticketImages);
         const script = buildTaskStartScript(taskId, env, agentCommand, {
           resetWorktree: opts.resetWorktree,
           clearFiles: opts.clearFiles,

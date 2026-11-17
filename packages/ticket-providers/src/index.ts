@@ -1,4 +1,4 @@
-export type { TicketProvider } from "./types.js";
+export type { TicketProvider, TicketImage } from "./types.js";
 export { GitHubTicketProvider } from "./github.js";
 export { GitLabTicketProvider } from "./gitlab.js";
 export { LinearTicketProvider } from "./linear.js";

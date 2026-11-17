@@ -1188,6 +1188,86 @@ describe("startTaskInRepoPod", () => {
     }
   });
 
+  it("stages ticket images over stdin before the start script runs", async () => {
+    mockRuntimeExec.mockReset();
+    mockRuntimeStartRun.mockReset();
+    const execSession = (out: string) => ({
+      stdin: { end: vi.fn() },
+      stdout: (async function* () {
+        yield Buffer.from(out);
+      })(),
+      close: vi.fn(),
+    });
+    const first = execSession("staged\n");
+    const second = execSession("staged\n");
+    mockRuntimeExec.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    mockRuntimeStartRun.mockResolvedValueOnce({ pid: 7, output: "" });
+    const pod = repoPod({ id: "pod-3", podName: "optio-repo-org-repo-0", state: "ready" });
+    const png = Buffer.from([1, 2, 3]);
+    const jpg = Buffer.from([4, 5]);
+
+    await startTaskInRepoPod(
+      pod,
+      "task-3",
+      ["agent"],
+      {},
+      {
+        initialStdin: "",
+        ticketImages: [
+          { name: "1.png", data: png },
+          { name: "2.jpg", data: jpg },
+        ],
+      },
+    );
+
+    expect(mockRuntimeExec.mock.calls.map((c) => c[1])).toEqual([
+      [
+        "bash",
+        "-c",
+        "rm -rf '/workspace/.task-inputs/task-3' && mkdir -p '/workspace/.task-inputs/task-3' && cat > '/workspace/.task-inputs/task-3/1.png' && echo staged",
+      ],
+      [
+        "bash",
+        "-c",
+        "mkdir -p '/workspace/.task-inputs/task-3' && cat > '/workspace/.task-inputs/task-3/2.jpg' && echo staged",
+      ],
+    ]);
+    expect(first.stdin.end).toHaveBeenCalledWith(png);
+    expect(second.stdin.end).toHaveBeenCalledWith(jpg);
+    expect(mockRuntimeExec.mock.invocationCallOrder[1]).toBeLessThan(
+      mockRuntimeStartRun.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("does not start the agent when an image cannot be staged", async () => {
+    mockRuntimeExec.mockReset();
+    mockRuntimeStartRun.mockReset();
+    mockRuntimeExec.mockResolvedValueOnce({
+      stdin: { end: vi.fn() },
+      stdout: (async function* () {
+        yield Buffer.from("cat: No space left on device\n");
+      })(),
+      close: vi.fn(),
+    });
+    vi.mocked(podPool.releaseSlot).mockResolvedValueOnce(null);
+    const pod = repoPod({ id: "pod-4", podName: "optio-repo-org-repo-0", state: "ready" });
+
+    await expect(
+      startTaskInRepoPod(
+        pod,
+        "task-4",
+        ["agent"],
+        {},
+        {
+          initialStdin: "",
+          ticketImages: [{ name: "1.png", data: Buffer.from([1]) }],
+        },
+      ),
+    ).rejects.toThrow("Could not stage 1.png for task task-4");
+    expect(mockRuntimeStartRun).not.toHaveBeenCalled();
+    expect(podPool.releaseSlot).toHaveBeenCalledWith("pod-4");
+  });
+
   it("gives the slot back when the start fails", async () => {
     mockRuntimeStartRun.mockRejectedValueOnce(new Error("start script failed"));
     vi.mocked(podPool.releaseSlot).mockResolvedValueOnce(null);
@@ -1221,6 +1301,17 @@ describe("the task start script (the run protocol)", () => {
     // The stale `-wt` worktree is pruned up front.
     expect(script).toContain(
       `git worktree remove --force /workspace/tasks/${taskId}-wt 2>/dev/null || true\ngit worktree prune 2>/dev/null || true\n`,
+    );
+  });
+
+  it("moves staged ticket images into the worktree's git-excluded .optio/", () => {
+    const script = buildTaskStartScript(taskId, env, agent, { runToken: "tok" });
+    const staged = `'/workspace/.task-inputs/${taskId}'`;
+    expect(script).toContain(
+      `if [ -d ${staged} ]; then\n  rm -rf .optio/ticket-images && mkdir -p .optio && mv ${staged} .optio/ticket-images\nfi`,
+    );
+    expect(script.indexOf(`mv ${staged}`)).toBeGreaterThan(
+      script.indexOf(`cd /workspace/tasks/${taskId}\n`),
     );
   });
 

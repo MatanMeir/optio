@@ -7,7 +7,18 @@ import {
   type TicketComment,
   type TicketProviderConfig,
 } from "@optio/shared";
-import type { TicketProvider } from "./types.js";
+import type { TicketImage, TicketProvider } from "./types.js";
+
+const LINEAR_UPLOAD_URL = /https:\/\/uploads\.linear\.app\/[^\s)"'<>\]]+/g;
+const MAX_TICKET_IMAGES = 10;
+const MAX_TICKET_IMAGE_BYTES = 5 * 1024 * 1024;
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/svg+xml": "svg",
+};
 
 export interface LinearProviderConfig extends TicketProviderConfig {
   apiKey: string;
@@ -132,6 +143,31 @@ export class LinearTicketProvider implements TicketProvider {
       first: 5,
     });
     return results.nodes.find((issue) => issue.identifier === identifier) ?? null;
+  }
+
+  async fetchTicketImages(body: string, config: TicketProviderConfig): Promise<TicketImage[]> {
+    const { apiKey } = asLinearConfig(config);
+    const urls = [...new Set(body.match(LINEAR_UPLOAD_URL) ?? [])].slice(0, MAX_TICKET_IMAGES);
+    const images: TicketImage[] = [];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, {
+          headers: { Authorization: apiKey },
+          signal: AbortSignal.timeout(15_000),
+        });
+        const type = res.headers.get("content-type")?.split(";")[0].trim() ?? "";
+        const ext = IMAGE_EXTENSIONS[type];
+        if (!res.ok || !ext || Number(res.headers.get("content-length")) > MAX_TICKET_IMAGE_BYTES) {
+          continue;
+        }
+        const data = Buffer.from(await res.arrayBuffer());
+        if (data.length > MAX_TICKET_IMAGE_BYTES) continue;
+        images.push({ name: `${images.length + 1}.${ext}`, sourceUrl: url, data });
+      } catch {
+        continue;
+      }
+    }
+    return images;
   }
 
   async addComment(ticketId: string, comment: string, config: TicketProviderConfig): Promise<void> {

@@ -1,7 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { ticketProviders, repos, ticketSyncClaims } from "../db/schema.js";
-import { getTicketProvider } from "@optio/ticket-providers";
+import { getTicketProvider, type TicketImage } from "@optio/ticket-providers";
 import type { TicketSource } from "@optio/shared";
 import { TaskState, normalizeRepoUrl } from "@optio/shared";
 import * as taskService from "./task-service.js";
@@ -95,6 +95,68 @@ export function ticketCallConfig(
   return mergedConfig;
 }
 
+async function loadTicketProviderConfig(
+  providerConfig: typeof ticketProviders.$inferSelect,
+): Promise<Record<string, unknown>> {
+  // Merge encrypted credentials from secrets store into provider config
+  let mergedConfig = { ...(providerConfig.config ?? {}) };
+  try {
+    const secretJson = await retrieveSecret(
+      `ticket-provider:${providerConfig.id}`,
+      "ticket-provider",
+    );
+    const credentials = JSON.parse(secretJson);
+    mergedConfig = { ...mergedConfig, ...credentials };
+  } catch {
+    // No secrets stored for this provider — use config as-is
+  }
+
+  // GitHub fallback: if no token was supplied via config or provider secret,
+  // resolve one via the centralized token service (GitHub App installation
+  // token → PAT). Lets users run ticket sync with only a GitHub App configured.
+  if (providerConfig.source === "github" && !(mergedConfig as { token?: string }).token) {
+    try {
+      (mergedConfig as { token?: string }).token = await getGitHubToken({ server: true });
+    } catch (err) {
+      logger.warn(
+        { err, providerId: providerConfig.id },
+        "[ticket-sync] No GitHub token available from app/PAT fallback",
+      );
+    }
+  }
+  return mergedConfig;
+}
+
+/**
+ * The images a ticket-created task's body links to, downloaded with the
+ * credentials of the provider it came from. Best-effort: [] when the task
+ * did not come from a provider or the download fails.
+ */
+export async function fetchTaskTicketImages(task: {
+  prompt: string;
+  ticketSource: string | null;
+  metadata: unknown;
+}): Promise<TicketImage[]> {
+  const providerId = (task.metadata as { ticketProviderId?: string } | null)?.ticketProviderId;
+  if (!providerId || !task.ticketSource) return [];
+  try {
+    const [providerConfig] = await db
+      .select()
+      .from(ticketProviders)
+      .where(eq(ticketProviders.id, providerId));
+    if (!providerConfig || providerConfig.source !== task.ticketSource) return [];
+    const provider = getTicketProvider(providerConfig.source as TicketSource);
+    if (!provider.fetchTicketImages) return [];
+    return await provider.fetchTicketImages(
+      task.prompt,
+      await loadTicketProviderConfig(providerConfig),
+    );
+  } catch (err) {
+    logger.warn({ err, providerId }, "Failed to fetch ticket images");
+    return [];
+  }
+}
+
 export async function syncAllTickets(): Promise<number> {
   const providers = await db
     .select()
@@ -108,33 +170,7 @@ export async function syncAllTickets(): Promise<number> {
 
   for (const providerConfig of providers) {
     try {
-      // Merge encrypted credentials from secrets store into provider config
-      let mergedConfig = { ...(providerConfig.config ?? {}) };
-      try {
-        const secretJson = await retrieveSecret(
-          `ticket-provider:${providerConfig.id}`,
-          "ticket-provider",
-        );
-        const credentials = JSON.parse(secretJson);
-        mergedConfig = { ...mergedConfig, ...credentials };
-      } catch {
-        // No secrets stored for this provider — use config as-is
-      }
-
-      // GitHub fallback: if no token was supplied via config or provider secret,
-      // resolve one via the centralized token service (GitHub App installation
-      // token → PAT). Lets users run ticket sync with only a GitHub App configured.
-      if (providerConfig.source === "github" && !(mergedConfig as { token?: string }).token) {
-        try {
-          (mergedConfig as { token?: string }).token = await getGitHubToken({ server: true });
-        } catch (err) {
-          logger.warn(
-            { err, providerId: providerConfig.id },
-            "[ticket-sync] No GitHub token available from app/PAT fallback",
-          );
-        }
-      }
-
+      const mergedConfig = await loadTicketProviderConfig(providerConfig);
       const provider = getTicketProvider(providerConfig.source as TicketSource);
       const tickets = await provider.fetchActionableTickets(mergedConfig);
 
@@ -260,7 +296,7 @@ export async function syncAllTickets(): Promise<number> {
             agentType,
             ticketSource: ticket.source,
             ticketExternalId: ticket.externalId,
-            metadata: { ticketUrl: ticket.url },
+            metadata: { ticketUrl: ticket.url, ticketProviderId: providerConfig.id },
             // Inherit the repo's workspace so webhook/poll-created tasks are
             // visible in the (workspace-scoped) UI — see issue #544.
             workspaceId: repoConfig?.workspaceId ?? null,

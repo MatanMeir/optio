@@ -76,7 +76,7 @@ import { taskQueue } from "../workers/task-worker.js";
 import { retrieveSecret } from "./secret-service.js";
 import { getGitHubToken } from "./github-token-service.js";
 import { getRepoByUrl } from "./repo-service.js";
-import { syncAllTickets, ticketCallConfig } from "./ticket-sync-service.js";
+import { fetchTaskTicketImages, syncAllTickets, ticketCallConfig } from "./ticket-sync-service.js";
 import { logger } from "../logger.js";
 
 /**
@@ -172,6 +172,7 @@ describe("ticket-sync-service", () => {
         agentType: "claude-code",
         ticketSource: "github",
         ticketExternalId: "123",
+        metadata: { ticketUrl: "https://github.com/o/r/issues/123", ticketProviderId: "p1" },
       }),
     );
     expect(taskService.transitionTask).toHaveBeenCalledWith("task-1", "queued", "ticket_sync");
@@ -935,5 +936,56 @@ describe("GitLab group ticket calls", () => {
     const projectConfig = { projectPath: "g/p" };
     expect(ticketCallConfig({ source: "gitlab", repo: "g/p" }, projectConfig)).toBe(projectConfig);
     expect(ticketCallConfig({ source: "github", repo: "a/b" }, {})).toEqual({});
+  });
+});
+
+describe("fetchTaskTicketImages", () => {
+  const linearProvider = { id: "p1", source: "linear", config: { teamId: "t" }, enabled: true };
+  const task = {
+    prompt: "Fix it ![x](https://uploads.linear.app/o/1/f)",
+    ticketSource: "linear",
+    metadata: { ticketUrl: "https://linear.app/o/issue/DS-1", ticketProviderId: "p1" },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("downloads with the credentials of the provider the task came from", async () => {
+    mockDbSelect([linearProvider]);
+    vi.mocked(retrieveSecret).mockResolvedValueOnce(JSON.stringify({ apiKey: "lin_key" }));
+    const image = {
+      name: "1.png",
+      sourceUrl: "https://uploads.linear.app/o/1/f",
+      data: Buffer.from([1]),
+    };
+    const fetchTicketImages = vi.fn().mockResolvedValue([image]);
+    vi.mocked(getTicketProvider).mockReturnValue({ fetchTicketImages } as any);
+
+    await expect(fetchTaskTicketImages(task)).resolves.toEqual([image]);
+    expect(retrieveSecret).toHaveBeenCalledWith("ticket-provider:p1", "ticket-provider");
+    expect(fetchTicketImages).toHaveBeenCalledWith(task.prompt, { teamId: "t", apiKey: "lin_key" });
+  });
+
+  it("is empty for a task that did not come from a provider", async () => {
+    mockDbSelect([linearProvider]);
+    await expect(fetchTaskTicketImages({ ...task, metadata: {} })).resolves.toEqual([]);
+    expect(db.select).not.toHaveBeenCalled();
+  });
+
+  it("is empty when the provider is gone, another source, or the download fails", async () => {
+    mockDbSelect([]);
+    await expect(fetchTaskTicketImages(task)).resolves.toEqual([]);
+
+    mockDbSelect([{ ...linearProvider, source: "jira" }]);
+    await expect(fetchTaskTicketImages(task)).resolves.toEqual([]);
+
+    mockDbSelect([linearProvider]);
+    vi.mocked(retrieveSecret).mockResolvedValueOnce(JSON.stringify({ apiKey: "lin_key" }));
+    vi.mocked(getTicketProvider).mockReturnValue({
+      fetchTicketImages: vi.fn().mockRejectedValue(new Error("network down")),
+    } as any);
+    await expect(fetchTaskTicketImages(task)).resolves.toEqual([]);
+    expect(logger.warn).toHaveBeenCalled();
   });
 });

@@ -157,6 +157,7 @@ export interface GitPlatform {
       commitId?: string;
     },
   ): Promise<{ url: string }>;
+  requestReviewers?(ri: RepoIdentifier, prNumber: number, reviewers: string[]): Promise<void>;
 
   // Issue reads/writes
   listIssues(

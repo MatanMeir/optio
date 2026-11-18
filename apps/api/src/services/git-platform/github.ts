@@ -368,6 +368,14 @@ export class GitHubPlatform implements GitPlatform {
     return { url: data.html_url ?? "" };
   }
 
+  async requestReviewers(ri: RepoIdentifier, prNumber: number, reviewers: string[]): Promise<void> {
+    await this.fetchJson(this.url(ri, `/pulls/${prNumber}/requested_reviewers`), {
+      method: "POST",
+      headers: this.headers(true),
+      body: JSON.stringify({ reviewers }),
+    });
+  }
+
   // ── Issue reads/writes ────────────────────────────────────────────────────
 
   async getIssue(ri: RepoIdentifier, number: number): Promise<Issue> {

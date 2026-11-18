@@ -49,12 +49,28 @@ function findingLines(verdict: ReviewVerdict): string[] {
     .map((c) => `- ${c.path}${c.line ? `:${c.line}` : ""}: ${c.body}`);
 }
 
-async function postReview(parent: Task, prNumber: number, verdict: ReviewVerdict) {
-  const { platform, ri } = await getGitPlatformForRepo(parent.repoUrl, {
+const platformFor = (parent: Task) =>
+  getGitPlatformForRepo(parent.repoUrl, {
     workspaceId: parent.workspaceId,
     userId: parent.ownerUserId ?? undefined,
     server: !parent.ownerUserId,
   });
+
+const passesReview = (verdict: ReviewVerdict) =>
+  /^\W*(Looks good|Minor issues)\b/i.test(verdict.summary ?? "");
+
+async function requestPassReviewers(parent: Task, prNumber: number) {
+  const reviewers = (process.env.OPTIO_REVIEW_PASS_REVIEWERS ?? "")
+    .split(",")
+    .map((r) => r.trim())
+    .filter(Boolean);
+  if (reviewers.length === 0) return;
+  const { platform, ri } = await platformFor(parent);
+  await platform.requestReviewers?.(ri, prNumber, reviewers);
+}
+
+async function postReview(parent: Task, prNumber: number, verdict: ReviewVerdict) {
+  const { platform, ri } = await platformFor(parent);
   const body = `**Optio review: ${verdict.verdict.replace("_", " ")}**\n\n${verdict.summary ?? ""}`;
   const comments = (verdict.fileComments ?? []).flatMap((c) =>
     c.path && c.body
@@ -85,8 +101,9 @@ async function postReview(parent: Task, prNumber: number, verdict: ReviewVerdict
 }
 
 /**
- * After a review subtask: posts its findings on the PR as a comment and,
- * when it asks for changes, resumes the coding task with them, up to
+ * After a review subtask: posts its findings on the PR as a comment. A passing
+ * review (Looks good / Minor issues) requests OPTIO_REVIEW_PASS_REVIEWERS; one
+ * that asks for changes resumes the coding task with them, up to
  * OPTIO_REVIEW_FIX_ROUNDS times. A review without a verdict file (the
  * default review prompt submits its own review) is left alone.
  */
@@ -101,6 +118,11 @@ export async function followUpReview(reviewTaskId: string): Promise<void> {
   await postReview(parent, pr.prNumber, verdict).catch((err) =>
     logger.warn({ err, taskId: parent.id }, "Failed to post the review on the PR"),
   );
+  if (passesReview(verdict)) {
+    await requestPassReviewers(parent, pr.prNumber).catch((err) =>
+      logger.warn({ err, taskId: parent.id }, "Failed to request reviewers on the PR"),
+    );
+  }
 
   if (verdict.verdict !== "request_changes") return;
   if ((await reviewsOf(parent.id)).length > MAX_REVIEW_FIX_ROUNDS) return;

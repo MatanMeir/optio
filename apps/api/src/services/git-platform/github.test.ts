@@ -241,6 +241,19 @@ describe("GitHubPlatform", () => {
     });
   });
 
+  describe("requestReviewers", () => {
+    it("requests the given users on the pull request", async () => {
+      mockJsonResponse({});
+
+      await platform.requestReviewers(ri, 42, ["fridaleibo", "andrey-debbie"]);
+
+      const [url, init] = mockFetch.mock.calls[0];
+      expect(url).toBe("https://api.github.com/repos/acme/widgets/pulls/42/requested_reviewers");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body)).toEqual({ reviewers: ["fridaleibo", "andrey-debbie"] });
+    });
+  });
+
   describe("listIssues", () => {
     it("fetches issues and maps response", async () => {
       mockJsonResponse([

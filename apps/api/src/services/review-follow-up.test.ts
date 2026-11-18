@@ -30,8 +30,12 @@ vi.mock("./task-service.js", () => ({
 }));
 
 const submitReview = vi.fn();
+const requestReviewers = vi.fn();
 vi.mock("./git-token-service.js", () => ({
-  getGitPlatformForRepo: async () => ({ platform: { submitReview }, ri: { repo: "r" } }),
+  getGitPlatformForRepo: async () => ({
+    platform: { submitReview, requestReviewers },
+    ri: { repo: "r" },
+  }),
 }));
 
 vi.mock("./pr-review-service.js", () => ({
@@ -89,6 +93,7 @@ const reviewTask = (verdict: unknown) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.unstubAllEnvs();
   reviews.length = 0;
   updates.length = 0;
   submitReview.mockResolvedValue({ url: "u" });
@@ -164,6 +169,35 @@ describe("followUpReview", () => {
     });
     expect(transitionTask).not.toHaveBeenCalled();
     expect(queueAdd).not.toHaveBeenCalled();
+  });
+
+  it("requests OPTIO_REVIEW_PASS_REVIEWERS when the review passes", async () => {
+    vi.stubEnv("OPTIO_REVIEW_PASS_REVIEWERS", "fridaleibo, andrey-debbie ,robert-joindebbie");
+    for (const summary of ["**Looks good**\n\nNothing found.", "**Minor issues**\n- [should fix] x"]) {
+      const review = { verdict: "comment", summary };
+      getTask.mockResolvedValueOnce(reviewTask(review)).mockResolvedValueOnce(parent);
+      await followUpReview("rev-1");
+    }
+
+    expect(requestReviewers.mock.calls).toEqual([
+      [{ repo: "r" }, 7, ["fridaleibo", "andrey-debbie", "robert-joindebbie"]],
+      [{ repo: "r" }, 7, ["fridaleibo", "andrey-debbie", "robert-joindebbie"]],
+    ]);
+  });
+
+  it("requests nobody on blocking issues or when no reviewers are configured", async () => {
+    const blocking = { verdict: "comment", summary: "**Blocking issues**\n- [blocking] y" };
+    const passing = { verdict: "comment", summary: "**Looks good**" };
+    vi.stubEnv("OPTIO_REVIEW_PASS_REVIEWERS", "fridaleibo");
+    getTask.mockResolvedValueOnce(reviewTask(blocking)).mockResolvedValueOnce(parent);
+    await followUpReview("rev-1");
+
+    vi.stubEnv("OPTIO_REVIEW_PASS_REVIEWERS", "");
+    getTask.mockResolvedValueOnce(reviewTask(passing)).mockResolvedValueOnce(parent);
+    await followUpReview("rev-1");
+
+    expect(submitReview).toHaveBeenCalledTimes(2);
+    expect(requestReviewers).not.toHaveBeenCalled();
   });
 
   it("stops resuming after OPTIO_REVIEW_FIX_ROUNDS fix rounds", async () => {

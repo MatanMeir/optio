@@ -1248,6 +1248,8 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     await repoPool.updateWorktreeState(taskId, "preserved");
     await taskService.transitionTask(taskId, TaskState.PR_OPENED, "pr_detected", detectedPrUrl);
     log.info({ prUrl: detectedPrUrl }, "PR opened");
+    const { announcePrOnTicket } = await import("../services/ticket-sync-service.js");
+    await announcePrOnTicket(taskId, detectedPrUrl, result.finalMessage ?? result.summary ?? "");
     const { reviewAgainAfterFix } = await import("../services/review-follow-up.js");
     await reviewAgainAfterFix(taskId).catch((err) =>
       log.warn({ err }, "Failed to launch re-review"),
@@ -1305,6 +1307,12 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
         log.info(
           { prUrl: apiFallbackPr.url },
           "PR found via API fallback after successful agent exit",
+        );
+        const { announcePrOnTicket } = await import("../services/ticket-sync-service.js");
+        await announcePrOnTicket(
+          taskId,
+          apiFallbackPr.url,
+          result.finalMessage ?? result.summary ?? "",
         );
       } else {
         await repoPool.updateWorktreeState(taskId, "preserved");

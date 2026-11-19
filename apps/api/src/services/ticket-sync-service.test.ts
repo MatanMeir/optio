@@ -81,6 +81,7 @@ import { retrieveSecret } from "./secret-service.js";
 import { getGitHubToken } from "./github-token-service.js";
 import { getRepoByUrl } from "./repo-service.js";
 import {
+  announcePrOnTicket,
   askOnTicket,
   fetchTaskTicketImages,
   redactSecrets,
@@ -1154,5 +1155,54 @@ describe("asking on the ticket and continuing on its answer", () => {
     expect(provider.fetchTicketComments).not.toHaveBeenCalled();
     expect(taskService.transitionTask).not.toHaveBeenCalled();
     expect(taskQueue.add).not.toHaveBeenCalled();
+  });
+
+  const prUrl = "https://github.com/o/r/pull/7";
+
+  it("announces the opened PR on the ticket with the report, without secrets", async () => {
+    mockDbSelect([linearProvider]);
+    const updates = mockDbUpdate();
+    const provider = mockLinear([]);
+    vi.mocked(taskService.getTask).mockResolvedValue({
+      ...waitingTask,
+      state: "pr_opened",
+      metadata: { ticketProviderId: "p1" },
+    } as any);
+
+    await announcePrOnTicket(
+      "t1",
+      prUrl,
+      "Sign-off needed: Rewards impact. Saw ghp_abcdefghijklmnopqrstuvwxyz0123",
+    );
+
+    const [ticketId, body] = provider.addComment.mock.calls[0];
+    expect(ticketId).toBe("DS-1");
+    expect(body.startsWith("🤖 **Optio** opened a pull request")).toBe(true);
+    expect(body).toContain(prUrl);
+    expect(body).toContain("Rewards impact");
+    expect(body).not.toContain("ghp_");
+    expect(updates.setCalls).toEqual([
+      { metadata: { ticketProviderId: "p1", ticketPrAlertUrl: prUrl } },
+    ]);
+  });
+
+  it("announces each PR once, and only for tasks that came from a ticket", async () => {
+    mockDbSelect([linearProvider]);
+    const updates = mockDbUpdate();
+    const provider = mockLinear([]);
+    vi.mocked(taskService.getTask).mockResolvedValueOnce({
+      ...waitingTask,
+      metadata: { ticketProviderId: "p1", ticketPrAlertUrl: prUrl },
+    } as any);
+    vi.mocked(taskService.getTask).mockResolvedValueOnce({
+      ...waitingTask,
+      ticketExternalId: null,
+    } as any);
+
+    await announcePrOnTicket("t1", prUrl, "Fix pushed.");
+    await announcePrOnTicket("t1", prUrl, "Fix pushed.");
+
+    expect(provider.addComment).not.toHaveBeenCalled();
+    expect(updates.setCalls).toEqual([]);
   });
 });

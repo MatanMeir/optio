@@ -17,6 +17,8 @@ import { logger } from "../logger.js";
 export const REVIEW_REPLIES_PATH = ".optio/review-replies.json";
 const QUIET_MS = parseIntEnv("OPTIO_REVIEW_COMMENTS_QUIET_MS", 180_000);
 const MAX_ROUNDS = parseIntEnv("OPTIO_REVIEW_COMMENT_ROUNDS", 5);
+const RETRY_MS = parseIntEnv("OPTIO_REVIEW_COMMENTS_RETRY_MS", 1_800_000);
+const MAX_FAILURES = parseIntEnv("OPTIO_REVIEW_COMMENT_FAILURES", 3);
 const OPTIO_REVIEW = "**Optio review:";
 
 type Task = typeof tasks.$inferSelect;
@@ -31,9 +33,12 @@ export interface Feedback {
 }
 
 interface ReviewCommentState {
-  reviewCommentsHandledUpTo?: string;
+  reviewCommentsHandledUpTo?: string | null;
+  reviewCommentsHandledBefore?: string | null;
   reviewCommentRounds?: number;
   reviewCommentsOpen?: Record<string, string> | null;
+  reviewCommentFailures?: number;
+  reviewCommentsRetryAfter?: string | null;
 }
 
 const fromOptio = (body: string) => body.startsWith(OPTIO_COMMENT) || body.startsWith(OPTIO_REVIEW);
@@ -41,17 +46,17 @@ const fromHuman = (c: { author: string; body: string }) =>
   !c.author.endsWith("[bot]") && !fromOptio(c.body) && c.body.trim() !== "";
 
 /**
- * Human feedback on a PR after `after`: review bodies, inline comments outside
- * Optio's own reviews, and PR comments that start with @optio.
+ * Human feedback on a PR after `after`: review bodies, inline comments in
+ * reviews known not to be Optio's own, and PR comments that start with @optio.
  */
 export function newFeedback(
   reviews: Review[],
   inline: InlineComment[],
   conversation: IssueComment[],
-  after?: string,
+  after?: string | null,
 ): Feedback[] {
   const isNew = (at?: string) => !!at && (!after || Date.parse(at) > Date.parse(after));
-  const optioReviews = new Set(reviews.filter((r) => fromOptio(r.body)).map((r) => r.id));
+  const humanReviews = new Set(reviews.filter((r) => !fromOptio(r.body)).map((r) => r.id));
   const threadStart = new Map(inline.map((c) => [c.id, c.body]));
   return [
     ...reviews
@@ -71,7 +76,7 @@ export function newFeedback(
       .filter(
         (c) =>
           fromHuman(c) &&
-          !(c.reviewId != null && optioReviews.has(c.reviewId)) &&
+          (c.reviewId == null || humanReviews.has(c.reviewId)) &&
           isNew(c.createdAt),
       )
       .map((c) => ({
@@ -143,6 +148,8 @@ export async function fixReviewComments(
   const state = (task.metadata ?? {}) as ReviewCommentState;
   if (task.state !== TaskState.PR_OPENED || !task.prUrl) return;
   if (Object.keys(state.reviewCommentsOpen ?? {}).length > 0) return;
+  if (state.reviewCommentsRetryAfter && Date.now() < Date.parse(state.reviewCommentsRetryAfter))
+    return;
   const [inline, conversation] = await Promise.all([
     platform.getInlineComments(ri, prNumber),
     platform.getIssueComments(ri, prNumber),
@@ -168,6 +175,7 @@ export async function fixReviewComments(
 
   await saveState(task.id, {
     reviewCommentsHandledUpTo: newest,
+    reviewCommentsHandledBefore: state.reviewCommentsHandledUpTo ?? null,
     reviewCommentRounds: rounds,
     reviewCommentsOpen: Object.fromEntries(feedback.map((f) => [f.id, f.author])),
   });
@@ -201,28 +209,72 @@ function parseReplies(file: string): Map<string, string> {
 }
 
 /**
+ * After a run that failed before answering: the comments count as not handled
+ * and the round as not used, and the next try waits OPTIO_REVIEW_COMMENTS_RETRY_MS.
+ * After OPTIO_REVIEW_COMMENT_FAILURES such runs in a row, says so on the PR.
+ */
+async function retryLater(
+  taskId: string,
+  state: ReviewCommentState,
+  runError: string,
+): Promise<string | null> {
+  const failures = (state.reviewCommentFailures ?? 0) + 1;
+  if (failures < MAX_FAILURES) {
+    await saveState(taskId, {
+      reviewCommentsOpen: null,
+      reviewCommentsHandledUpTo: state.reviewCommentsHandledBefore ?? null,
+      reviewCommentRounds: Math.max(0, (state.reviewCommentRounds ?? 1) - 1),
+      reviewCommentFailures: failures,
+      reviewCommentsRetryAfter: new Date(Date.now() + RETRY_MS).toISOString(),
+    });
+    logger.warn({ taskId, failures, runError }, "Review-comments run failed; will retry");
+    return null;
+  }
+  await saveState(taskId, {
+    reviewCommentsOpen: null,
+    reviewCommentFailures: 0,
+    reviewCommentsRetryAfter: null,
+  });
+  return `${OPTIO_COMMENT} couldn't address the review comments: the run failed ${MAX_FAILURES} times in a row. Last error: ${redactSecrets(runError.trim().split("\n")[0])}`;
+}
+
+/**
  * After a review-comments run: replies under each inline comment, and in one
  * PR comment for review bodies, @optio comments, and anything the agent left
- * unanswered (with its final report).
+ * unanswered (with its final report). A run that failed before answering is
+ * retried later instead.
  */
 export async function postReviewReplies(
   taskId: string,
   repliesFile: string,
   report: string,
+  runError?: string,
 ): Promise<void> {
   try {
     const task = await taskService.getTask(taskId);
-    const open = (task?.metadata as ReviewCommentState | null)?.reviewCommentsOpen;
+    const state = (task?.metadata ?? {}) as ReviewCommentState;
+    const open = state.reviewCommentsOpen;
     const pr = task?.prUrl ? parsePrUrl(task.prUrl) : null;
     if (!task || !pr || !open) return;
-    await saveState(taskId, { reviewCommentsOpen: null });
 
     const replies = parseReplies(repliesFile);
+    const giveUp = runError && replies.size === 0 ? await retryLater(taskId, state, runError) : "";
+    if (giveUp === null) return;
+    if (!giveUp) {
+      await saveState(taskId, {
+        reviewCommentsOpen: null,
+        ...(state.reviewCommentFailures ? { reviewCommentFailures: 0 } : {}),
+      });
+    }
     const { platform, ri } = await getGitPlatformForRepo(task.repoUrl, {
       workspaceId: task.workspaceId,
       userId: task.ownerUserId ?? undefined,
       server: !task.ownerUserId,
     });
+    if (giveUp) {
+      await platform.createIssueComment(ri, pr.prNumber, giveUp);
+      return;
+    }
     const inPrComment: string[] = [];
     for (const [id, author] of Object.entries(open)) {
       const reply = replies.get(id);

@@ -63,6 +63,13 @@ const optioReview: Review = {
   submittedAt: minutesAgo(60),
 };
 const inlineBase = { path: "src/a.ts", line: 12, inReplyToId: null, createdAt: minutesAgo(10) };
+const reviewHolding = (id: number, author = "MatanMeir"): Review => ({
+  id,
+  author,
+  state: "COMMENTED",
+  body: "",
+  submittedAt: minutesAgo(10),
+});
 
 describe("newFeedback", () => {
   it("keeps human feedback and drops Optio's own, bots, approvals and plain PR comments", () => {
@@ -76,7 +83,10 @@ describe("newFeedback", () => {
         submittedAt: minutesAgo(10),
       },
       { id: 3, author: "fridaleibo", state: "APPROVED", body: "LGTM", submittedAt: minutesAgo(5) },
-      { id: 4, author: "MatanMeir", state: "COMMENTED", body: "", submittedAt: minutesAgo(10) },
+      reviewHolding(4),
+      reviewHolding(5),
+      reviewHolding(6),
+      reviewHolding(7, "coderabbitai[bot]"),
     ];
     const inline: InlineComment[] = [
       { ...inlineBase, id: 10, reviewId: 1, author: "MatanMeir", body: "Optio's own finding." },
@@ -140,7 +150,16 @@ describe("newFeedback", () => {
         createdAt: minutesAgo(5),
       },
     ];
-    expect(newFeedback([], inline, [], minutesAgo(30)).map((f) => f.id)).toEqual(["12"]);
+    const reviews = [reviewHolding(4), reviewHolding(5)];
+    expect(newFeedback(reviews, inline, [], minutesAgo(30)).map((f) => f.id)).toEqual(["12"]);
+  });
+
+  it("skips inline comments whose review it can't see, so a failed reviews read never makes Optio's own findings look human", () => {
+    const inline: InlineComment[] = [
+      { ...inlineBase, id: 10, reviewId: 1, author: "MatanMeir", body: "Optio's own finding." },
+      { ...inlineBase, id: 11, reviewId: null, author: "fridaleibo", body: "No review attached." },
+    ];
+    expect(newFeedback([], inline, []).map((f) => f.id)).toEqual(["11"]);
   });
 });
 
@@ -161,6 +180,7 @@ describe("fixReviewComments", () => {
     body: "Use the shared helper.",
     createdAt,
   });
+  const fridasReview = reviewHolding(4, "fridaleibo");
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -190,25 +210,40 @@ describe("fixReviewComments", () => {
 
   it("waits while the reviewer may still be commenting", async () => {
     platform.getInlineComments.mockResolvedValue([comment(minutesAgo(1))]);
-    await fixReviewComments(task(), platform as never, {} as never, pr, []);
+    await fixReviewComments(task(), platform as never, {} as never, pr, [fridasReview]);
     expect(metadataPatches).toEqual([]);
+    expect(queueAdd).not.toHaveBeenCalled();
+  });
+
+  it("waits until the retry time after a failed run", async () => {
+    platform.getInlineComments.mockResolvedValue([comment(minutesAgo(5))]);
+    await fixReviewComments(
+      task({ reviewCommentsRetryAfter: new Date(Date.now() + 60_000).toISOString() }),
+      platform as never,
+      {} as never,
+      pr,
+      [fridasReview],
+    );
+    expect(platform.getInlineComments).not.toHaveBeenCalled();
     expect(queueAdd).not.toHaveBeenCalled();
   });
 
   it("resumes the task on its branch with the comments once they're quiet", async () => {
     const at = minutesAgo(5);
+    const before = minutesAgo(90);
     platform.getInlineComments.mockResolvedValue([comment(at)]);
     await fixReviewComments(
-      task({ reviewCommentRounds: 1 }),
+      task({ reviewCommentRounds: 1, reviewCommentsHandledUpTo: before }),
       platform as never,
       {} as never,
       pr,
-      [],
+      [fridasReview],
     );
 
     expect(metadataPatches).toEqual([
       {
         reviewCommentsHandledUpTo: at,
+        reviewCommentsHandledBefore: before,
         reviewCommentRounds: 2,
         reviewCommentsOpen: { "11": "fridaleibo" },
       },
@@ -223,13 +258,9 @@ describe("fixReviewComments", () => {
 
   it("says so on the PR instead of resuming once the rounds are used up", async () => {
     platform.getInlineComments.mockResolvedValue([comment(minutesAgo(5))]);
-    await fixReviewComments(
-      task({ reviewCommentRounds: 5 }),
-      platform as never,
-      {} as never,
-      pr,
-      [],
-    );
+    await fixReviewComments(task({ reviewCommentRounds: 5 }), platform as never, {} as never, pr, [
+      fridasReview,
+    ]);
     expect(queueAdd).not.toHaveBeenCalled();
     expect(platform.createIssueComment.mock.calls[0][2]).toMatch(
       /^🤖 \*\*Optio\*\* has addressed review comments 5 times/,
@@ -238,13 +269,16 @@ describe("fixReviewComments", () => {
 });
 
 describe("postReviewReplies", () => {
-  const withOpen = (open: Record<string, string> | undefined) => ({
+  const withOpen = (
+    open: Record<string, string> | undefined,
+    metadata: Record<string, unknown> = {},
+  ) => ({
     id: "task-1",
     prUrl: "https://github.com/o/r/pull/7",
     repoUrl: "https://github.com/o/r",
     workspaceId: "ws",
     ownerUserId: null,
-    metadata: { reviewCommentsOpen: open },
+    metadata: { reviewCommentsOpen: open, ...metadata },
   });
 
   beforeEach(() => {
@@ -292,5 +326,61 @@ describe("postReviewReplies", () => {
     expect(platform.createIssueComment.mock.calls[0][2]).toBe(
       "🤖 **Optio** addressed the review comments.\n\n**@fridaleibo:** Done, token [redacted] removed.\n\nReport with [redacted].",
     );
+  });
+
+  it("retries later instead of claiming it addressed the comments when the run failed", async () => {
+    const before = minutesAgo(90);
+    getTask.mockResolvedValue(
+      withOpen(
+        { "11": "fridaleibo" },
+        { reviewCommentsHandledBefore: before, reviewCommentRounds: 2 },
+      ),
+    );
+
+    await postReviewReplies("task-1", "", "", "You've hit your individual spend limit");
+
+    expect(platform.createIssueComment).not.toHaveBeenCalled();
+    expect(platform.replyToInlineComment).not.toHaveBeenCalled();
+    expect(metadataPatches).toEqual([
+      {
+        reviewCommentsOpen: null,
+        reviewCommentsHandledUpTo: before,
+        reviewCommentRounds: 1,
+        reviewCommentFailures: 1,
+        reviewCommentsRetryAfter: expect.any(String),
+      },
+    ]);
+  });
+
+  it("says so on the PR once the runs have failed too many times in a row", async () => {
+    getTask.mockResolvedValue(withOpen({ "11": "fridaleibo" }, { reviewCommentFailures: 2 }));
+
+    await postReviewReplies("task-1", "", "", "Agent failed: github_pat_abc leaked\nstack");
+
+    expect(metadataPatches).toEqual([
+      { reviewCommentsOpen: null, reviewCommentFailures: 0, reviewCommentsRetryAfter: null },
+    ]);
+    expect(platform.createIssueComment).toHaveBeenCalledWith(
+      { repo: "r" },
+      7,
+      "🤖 **Optio** couldn't address the review comments: the run failed 3 times in a row. Last error: Agent failed: [redacted] leaked",
+    );
+  });
+
+  it("still posts the replies a failed run managed to write", async () => {
+    getTask.mockResolvedValue(withOpen({ "11": "fridaleibo" }, { reviewCommentFailures: 1 }));
+    platform.replyToInlineComment.mockResolvedValue(undefined);
+    const file = JSON.stringify([{ id: 11, reply: "Fixed in abc1234." }]);
+
+    await postReviewReplies("task-1", file, "Report.", "Agent exited 1");
+
+    expect(metadataPatches).toEqual([{ reviewCommentsOpen: null, reviewCommentFailures: 0 }]);
+    expect(platform.replyToInlineComment).toHaveBeenCalledWith(
+      { repo: "r" },
+      7,
+      11,
+      "🤖 **Optio**: Fixed in abc1234.",
+    );
+    expect(platform.createIssueComment).not.toHaveBeenCalled();
   });
 });

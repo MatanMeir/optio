@@ -1160,6 +1160,7 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
       taskId,
       await readReviewDraft(runtime, pod.handle, taskId, REVIEW_REPLIES_PATH),
       result.finalMessage ?? result.summary ?? "",
+      result.success ? undefined : (result.error ?? "Agent failed"),
     );
   };
 

@@ -291,9 +291,12 @@ export class GitHubPlatform implements GitPlatform {
   }
 
   async getReviews(ri: RepoIdentifier, prNumber: number): Promise<Review[]> {
-    const data = await this.fetchJson<any[]>(this.url(ri, `/pulls/${prNumber}/reviews`), {
-      headers: this.headers(),
-    });
+    const data = await this.fetchJson<any[]>(
+      this.url(ri, `/pulls/${prNumber}/reviews?per_page=100`),
+      {
+        headers: this.headers(),
+      },
+    );
     return data.map((r: any) => ({
       id: r.id,
       author: r.user?.login ?? "unknown",

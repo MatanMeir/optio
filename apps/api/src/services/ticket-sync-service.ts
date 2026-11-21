@@ -161,7 +161,7 @@ export async function fetchTaskTicketImages(task: {
   }
 }
 
-const OPTIO_COMMENT = "🤖 **Optio**";
+export const OPTIO_COMMENT = "🤖 **Optio**";
 const MAX_TICKET_QUESTION_ROUNDS = parseIntEnv("OPTIO_TICKET_QUESTION_ROUNDS", 3);
 const SECRET_PATTERNS = [
   /github_pat_\w+/g,

@@ -1250,6 +1250,13 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     log.info({ prUrl: detectedPrUrl }, "PR opened");
     const { announcePrOnTicket } = await import("../services/ticket-sync-service.js");
     await announcePrOnTicket(taskId, detectedPrUrl, result.finalMessage ?? result.summary ?? "");
+    const { postReviewReplies, REVIEW_REPLIES_PATH } =
+      await import("../services/review-comment-fixes.js");
+    await postReviewReplies(
+      taskId,
+      await readReviewDraft(runtime, pod.handle, taskId, REVIEW_REPLIES_PATH),
+      result.finalMessage ?? result.summary ?? "",
+    );
     const { reviewAgainAfterFix } = await import("../services/review-follow-up.js");
     await reviewAgainAfterFix(taskId).catch((err) =>
       log.warn({ err }, "Failed to launch re-review"),

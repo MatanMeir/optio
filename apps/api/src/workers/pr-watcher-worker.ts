@@ -170,6 +170,13 @@ async function pollPrs(): Promise<void> {
         } catch {}
       }
 
+      if (task.state === "pr_opened" && prData.state === "open" && !prData.merged) {
+        const { fixReviewComments } = await import("../services/review-comment-fixes.js");
+        await fixReviewComments(task, platform, ri, prNumber, reviewsData).catch((err) =>
+          logger.warn({ err, taskId: task.id }, "Failed to check the PR's review comments"),
+        );
+      }
+
       // CI and review status are left to the reconciler: it compares the live
       // PR with the status it last recorded to fire its one-time actions.
       const updates: Record<string, unknown> = {

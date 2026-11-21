@@ -175,6 +175,19 @@ describe("fixReviewComments", () => {
     expect(transitionTask).not.toHaveBeenCalled();
   });
 
+  it("doesn't start a round while the last one's replies are pending", async () => {
+    platform.getInlineComments.mockResolvedValue([comment(minutesAgo(5))]);
+    await fixReviewComments(
+      task({ reviewCommentsOpen: { "10": "fridaleibo" } }),
+      platform as never,
+      {} as never,
+      pr,
+      [],
+    );
+    expect(platform.getInlineComments).not.toHaveBeenCalled();
+    expect(queueAdd).not.toHaveBeenCalled();
+  });
+
   it("waits while the reviewer may still be commenting", async () => {
     platform.getInlineComments.mockResolvedValue([comment(minutesAgo(1))]);
     await fixReviewComments(task(), platform as never, {} as never, pr, []);

@@ -1153,6 +1153,16 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
   });
   if (settled === "taken" || settled === "reset") return endOfLoss(settled);
 
+  const replyToReviewComments = async () => {
+    const { postReviewReplies, REVIEW_REPLIES_PATH } =
+      await import("../services/review-comment-fixes.js");
+    await postReviewReplies(
+      taskId,
+      await readReviewDraft(runtime, pod.handle, taskId, REVIEW_REPLIES_PATH),
+      result.finalMessage ?? result.summary ?? "",
+    );
+  };
+
   // Before processing results, verify this worker still owns the task.
   // A force-redo may have reset the task while we were streaming.
   const taskAfterExec = await taskService.getTask(taskId);
@@ -1161,6 +1171,8 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
       { currentState: taskAfterExec?.state },
       "Task state changed during execution — skipping final transition (likely force-redo)",
     );
+    // A run resumed on an open PR is moved to pr_opened while its agent works.
+    if (taskAfterExec?.state === TaskState.PR_OPENED) await replyToReviewComments();
     await closeAttachment(hold);
     return "finished";
   }
@@ -1250,13 +1262,7 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     log.info({ prUrl: detectedPrUrl }, "PR opened");
     const { announcePrOnTicket } = await import("../services/ticket-sync-service.js");
     await announcePrOnTicket(taskId, detectedPrUrl, result.finalMessage ?? result.summary ?? "");
-    const { postReviewReplies, REVIEW_REPLIES_PATH } =
-      await import("../services/review-comment-fixes.js");
-    await postReviewReplies(
-      taskId,
-      await readReviewDraft(runtime, pod.handle, taskId, REVIEW_REPLIES_PATH),
-      result.finalMessage ?? result.summary ?? "",
-    );
+    await replyToReviewComments();
     const { reviewAgainAfterFix } = await import("../services/review-follow-up.js");
     await reviewAgainAfterFix(taskId).catch((err) =>
       log.warn({ err }, "Failed to launch re-review"),

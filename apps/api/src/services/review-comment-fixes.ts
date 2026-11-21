@@ -142,6 +142,7 @@ export async function fixReviewComments(
 ): Promise<void> {
   const state = (task.metadata ?? {}) as ReviewCommentState;
   if (task.state !== TaskState.PR_OPENED || !task.prUrl) return;
+  if (Object.keys(state.reviewCommentsOpen ?? {}).length > 0) return;
   const [inline, conversation] = await Promise.all([
     platform.getInlineComments(ri, prNumber),
     platform.getIssueComments(ri, prNumber),

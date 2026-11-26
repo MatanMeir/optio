@@ -171,9 +171,32 @@ describe("followUpReview", () => {
     expect(queueAdd).not.toHaveBeenCalled();
   });
 
+  it("posts at most 5 inline comments, each cut to its limit", async () => {
+    const long = {
+      verdict: "comment",
+      summary: "**Minor issues**",
+      fileComments: Array.from({ length: 7 }, (_, i) => ({
+        path: `src/f${i}.ts`,
+        line: 1,
+        body: `Short point. ${"x".repeat(500)}`,
+      })),
+    };
+    getTask.mockResolvedValueOnce(reviewTask(long)).mockResolvedValueOnce(parent);
+
+    await followUpReview("rev-1");
+
+    const { comments } = submitReview.mock.calls[0][2];
+    expect(comments).toHaveLength(5);
+    expect(comments[0].body.length).toBeLessThanOrEqual(400);
+    expect(comments[0].body.endsWith("…")).toBe(true);
+  });
+
   it("requests OPTIO_REVIEW_PASS_REVIEWERS when the review passes", async () => {
     vi.stubEnv("OPTIO_REVIEW_PASS_REVIEWERS", "fridaleibo, andrey-debbie ,robert-joindebbie");
-    for (const summary of ["**Looks good**\n\nNothing found.", "**Minor issues**\n- [should fix] x"]) {
+    for (const summary of [
+      "**Looks good**\n\nNothing found.",
+      "**Minor issues**\n- [should fix] x",
+    ]) {
       const review = { verdict: "comment", summary };
       getTask.mockResolvedValueOnce(reviewTask(review)).mockResolvedValueOnce(parent);
       await followUpReview("rev-1");

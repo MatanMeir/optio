@@ -12,6 +12,7 @@ import { tasks } from "../db/schema.js";
 import * as taskService from "./task-service.js";
 import { getGitPlatformForRepo } from "./git-token-service.js";
 import { OPTIO_COMMENT, redactSecrets } from "./ticket-sync-service.js";
+import { TEXT_LIMITS, clip } from "./text-limits.js";
 import { logger } from "../logger.js";
 
 export const REVIEW_REPLIES_PATH = ".optio/review-replies.json";
@@ -285,14 +286,14 @@ export async function postReviewReplies(
             ri,
             pr.prNumber,
             Number(id),
-            `${OPTIO_COMMENT}: ${redactSecrets(reply)}`,
+            `${OPTIO_COMMENT}: ${clip(redactSecrets(reply), TEXT_LIMITS.reply)}`,
           );
           continue;
         } catch (err) {
           logger.warn({ err, taskId, commentId: id }, "Failed to reply under a review comment");
         }
       }
-      inPrComment.push(`**@${author}:** ${redactSecrets(reply)}`);
+      inPrComment.push(`**@${author}:** ${clip(redactSecrets(reply), TEXT_LIMITS.reply)}`);
     }
     const unanswered = Object.keys(open).some((id) => !replies.has(id));
     if (inPrComment.length === 0 && !unanswered) return;
@@ -302,7 +303,7 @@ export async function postReviewReplies(
       [
         `${OPTIO_COMMENT} addressed the review comments.`,
         ...inPrComment,
-        unanswered ? redactSecrets(report.trim()) : "",
+        unanswered ? clip(redactSecrets(report), TEXT_LIMITS.prAlert) : "",
       ]
         .filter(Boolean)
         .join("\n\n"),

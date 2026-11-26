@@ -5,6 +5,7 @@ import { tasks } from "../db/schema.js";
 import * as taskService from "./task-service.js";
 import { getGitPlatformForRepo } from "./git-token-service.js";
 import { extractVerdictJson } from "./pr-review-service.js";
+import { TEXT_LIMITS, clip } from "./text-limits.js";
 import { logger } from "../logger.js";
 
 const MAX_REVIEW_FIX_ROUNDS = parseIntEnv("OPTIO_REVIEW_FIX_ROUNDS", 2);
@@ -71,19 +72,21 @@ async function requestPassReviewers(parent: Task, prNumber: number) {
 
 async function postReview(parent: Task, prNumber: number, verdict: ReviewVerdict) {
   const { platform, ri } = await platformFor(parent);
-  const body = `**Optio review: ${verdict.verdict.replace("_", " ")}**\n\n${verdict.summary ?? ""}`;
-  const comments = (verdict.fileComments ?? []).flatMap((c) =>
-    c.path && c.body
-      ? [
-          {
-            path: c.path,
-            body: c.body,
-            ...(c.line ? { line: c.line } : {}),
-            ...(c.side ? { side: c.side } : {}),
-          },
-        ]
-      : [],
-  );
+  const body = `**Optio review: ${verdict.verdict.replace("_", " ")}**\n\n${clip(verdict.summary ?? "", TEXT_LIMITS.reviewSummary)}`;
+  const comments = (verdict.fileComments ?? [])
+    .flatMap((c) =>
+      c.path && c.body
+        ? [
+            {
+              path: c.path,
+              body: clip(c.body, TEXT_LIMITS.reviewComment),
+              ...(c.line ? { line: c.line } : {}),
+              ...(c.side ? { side: c.side } : {}),
+            },
+          ]
+        : [],
+    )
+    .slice(0, TEXT_LIMITS.reviewComments);
   try {
     await platform.submitReview(ri, prNumber, {
       event: "COMMENT",
@@ -95,7 +98,7 @@ async function postReview(parent: Task, prNumber: number, verdict: ReviewVerdict
     // A line outside the diff rejects the whole review: post the findings in its body.
     await platform.submitReview(ri, prNumber, {
       event: "COMMENT",
-      body: [body, ...findingLines(verdict)].join("\n"),
+      body: [body, ...findingLines({ ...verdict, fileComments: comments })].join("\n"),
     });
   }
 }

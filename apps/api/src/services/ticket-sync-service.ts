@@ -10,6 +10,7 @@ import { retrieveSecret } from "./secret-service.js";
 import { getGitHubToken } from "./github-token-service.js";
 import { logger } from "../logger.js";
 import { buildCommentsSection, type TicketCommentLike } from "./ticket-context.js";
+import { TEXT_LIMITS, clip } from "./text-limits.js";
 import { recordAuthEvent } from "./auth-failure-detector.js";
 
 /** Auto-disable a provider after this many consecutive failures. */
@@ -197,7 +198,7 @@ export async function askOnTicket(taskId: string, report: string): Promise<void>
       task.ticketExternalId,
       [
         `${OPTIO_COMMENT} stopped without opening a pull request (task \`${task.id}\`).`,
-        redactSecrets(report),
+        clip(redactSecrets(report), TEXT_LIMITS.ticketReport),
         waitsForAnswer
           ? "_Reply on this ticket to answer. Optio reads replies within a minute and continues._"
           : "_Optio has asked enough times on this ticket and will not continue on its own._",
@@ -232,7 +233,7 @@ export async function announcePrOnTicket(
       task.ticketExternalId,
       [
         `${OPTIO_COMMENT} opened a pull request: ${prUrl} (task \`${task.id}\`).`,
-        redactSecrets(report.trim()),
+        clip(redactSecrets(report), TEXT_LIMITS.prAlert),
         "_It merges only after a human approves it on GitHub._",
       ]
         .filter(Boolean)

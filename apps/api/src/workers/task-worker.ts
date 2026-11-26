@@ -338,6 +338,11 @@ export function startTaskWorker() {
         // Get task details
         const task = await taskService.getTask(taskId);
         if (!task) throw new Error(`Task not found: ${taskId}`);
+        const { ticketRepliesPrompt } = await import("../services/ticket-replies.js");
+        const replyPrompt =
+          reviewOverride || task.taskType === "review" ? "" : await ticketRepliesPrompt(task);
+        const runPrompt = [resumePrompt, replyPrompt].filter(Boolean).join("\n\n---\n\n");
+        const onPrBranch = restartFromBranch || (!!replyPrompt && !!task.prUrl);
 
         // Get agent adapter and build config
         const adapter = getAdapter(task.agentType);
@@ -648,7 +653,7 @@ export function startTaskWorker() {
         });
 
         // Force-restart: tell the exec script to use the existing PR branch
-        if (restartFromBranch) {
+        if (onPrBranch) {
           allEnv.OPTIO_RESTART_FROM_BRANCH = "true";
         }
 
@@ -752,7 +757,7 @@ export function startTaskWorker() {
         // skip the agent entirely and transition straight to pr_opened.
         // This avoids wasting compute on tasks killed by restarts/reconcile.
         const isReviewTask0 = !!reviewOverride || task.taskType === "review";
-        if (!restartFromBranch && !resumeSessionId && !isReviewTask0) {
+        if (!onPrBranch && !resumeSessionId && !isReviewTask0) {
           const existingPr = await checkExistingPr(task.repoUrl, taskId, taskWorkspaceId);
           if (existingPr) {
             log.info(
@@ -768,6 +773,10 @@ export function startTaskWorker() {
               "existing_pr_detected",
               existingPr.url,
             );
+            if (replyPrompt) {
+              const { releaseTicketReplies } = await import("../services/ticket-replies.js");
+              await releaseTicketReplies(taskId);
+            }
             return;
           }
         }
@@ -778,7 +787,7 @@ export function startTaskWorker() {
         const isReviewTask = !!reviewOverride || task.taskType === "review";
         const agentCommand = buildAgentCommand(task.agentType, allEnv, {
           resumeSessionId,
-          resumePrompt,
+          resumePrompt: runPrompt || undefined,
           isReview: isReviewTask,
           maxTurnsCoding: repoConfig?.maxTurnsCoding ?? undefined,
           maxTurnsReview: repoConfig?.maxTurnsReview ?? undefined,
@@ -1163,6 +1172,16 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
       result.success ? undefined : (result.error ?? "Agent failed"),
     );
   };
+  const replyOnTicket = async () => {
+    const { finishTicketReplies, TICKET_REPLIES_PATH } =
+      await import("../services/ticket-replies.js");
+    await finishTicketReplies(
+      taskId,
+      () => readReviewDraft(runtime, pod.handle, taskId, TICKET_REPLIES_PATH),
+      result.finalMessage ?? result.summary ?? "",
+      result.success ? undefined : (result.error ?? "Agent failed"),
+    );
+  };
 
   // Before processing results, verify this worker still owns the task.
   // A force-redo may have reset the task while we were streaming.
@@ -1174,6 +1193,8 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     );
     // A run resumed on an open PR is moved to pr_opened while its agent works.
     if (taskAfterExec?.state === TaskState.PR_OPENED) await replyToReviewComments();
+    // Queued again: the next attempt takes the ticket replies over.
+    if (taskAfterExec && taskAfterExec.state !== TaskState.QUEUED) await replyOnTicket();
     await closeAttachment(hold);
     return "finished";
   }
@@ -1404,6 +1425,8 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
       }
     }
   }
+
+  await replyOnTicket();
 
   // The run is over and every byte of its output is a log row: its
   // directory in the pod (output, stdin, the runtime's config) goes.

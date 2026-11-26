@@ -10,6 +10,7 @@ vi.mock("@linear/sdk", () => {
         issues: vi.fn(),
       };
     }),
+    parseLinearError: (err: unknown) => err,
   };
 });
 
@@ -190,48 +191,121 @@ describe("LinearTicketProvider.fetchTicketImages", () => {
 });
 
 describe("LinearTicketProvider issue lookup by identifier", () => {
-  function clientWith(issue: ReturnType<typeof vi.fn>, createComment = vi.fn()) {
+  function clientWith(issue: ReturnType<typeof vi.fn>, request = vi.fn()) {
     vi.mocked(LinearClient).mockImplementation(function () {
-      return { issue, createComment } as unknown as InstanceType<typeof LinearClient>;
+      return { issue, client: { request } } as unknown as InstanceType<typeof LinearClient>;
     });
-    return { issue, createComment };
+    return { issue, request };
   }
 
-  it("comments on the issue found by its identifier", async () => {
-    const { issue, createComment } = clientWith(vi.fn().mockResolvedValue({ id: "uuid-1" }));
-
-    await new LinearTicketProvider().addComment("DS-1", "hello", baseConfig());
-
-    expect(issue).toHaveBeenCalledWith("DS-1");
-    expect(createComment).toHaveBeenCalledWith({ issueId: "uuid-1", body: "hello" });
+  const page = (
+    nodes: object[],
+    pageInfo: { hasNextPage: boolean; endCursor?: string },
+    issue: { labels?: string[]; state?: string } = {},
+  ) => ({
+    issue: {
+      state: { type: issue.state ?? "started" },
+      labels: { nodes: (issue.labels ?? ["optio"]).map((name) => ({ name })) },
+      comments: { nodes, pageInfo },
+    },
   });
 
-  it("reads the comments of the issue found by its identifier", async () => {
-    const comments = vi.fn().mockResolvedValue({
-      nodes: [
+  it("comments on the issue found by its identifier, in a thread when asked, and returns the new comment's id", async () => {
+    const request = vi.fn().mockResolvedValue({ commentCreate: { comment: { id: "c-new" } } });
+    const { issue } = clientWith(vi.fn().mockResolvedValue({ id: "uuid-1" }), request);
+
+    expect(await new LinearTicketProvider().addComment("DS-1", "hello", baseConfig())).toBe(
+      "c-new",
+    );
+    await new LinearTicketProvider().addComment("DS-1", "in thread", baseConfig(), "c-root");
+
+    expect(issue).toHaveBeenCalledWith("DS-1");
+    expect(request.mock.calls.map((c) => c[1])).toEqual([
+      { input: { issueId: "uuid-1", body: "hello" } },
+      { input: { issueId: "uuid-1", body: "in thread", parentId: "c-root" } },
+    ]);
+  });
+
+  it("reads every comment with its id, parent and author, page after page", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(
+        page(
+          [
+            {
+              id: "c1",
+              body: "🤖 **Optio** opened a pull request",
+              createdAt: "2026-01-02T00:00:00.000Z",
+              parent: null,
+              user: { name: "Matan" },
+            },
+          ],
+          { hasNextPage: true, endCursor: "cur-1" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        page(
+          [
+            {
+              id: "c2",
+              body: "make it tomorrow",
+              createdAt: "2026-01-03T00:00:00.000Z",
+              parent: { id: "c1" },
+              user: { displayName: "frida" },
+            },
+          ],
+          { hasNextPage: false },
+        ),
+      );
+    clientWith(vi.fn(), request);
+
+    const thread = await new LinearTicketProvider().fetchTicketThread("DS-1", baseConfig());
+
+    expect(thread).toEqual({
+      actionable: true,
+      comments: [
         {
-          body: "yes",
-          createdAt: new Date("2026-01-02"),
-          user: Promise.resolve({ name: "Matan" }),
+          id: "c1",
+          parentId: undefined,
+          author: "Matan",
+          body: "🤖 **Optio** opened a pull request",
+          createdAt: "2026-01-02T00:00:00.000Z",
+        },
+        {
+          id: "c2",
+          parentId: "c1",
+          author: "frida",
+          body: "make it tomorrow",
+          createdAt: "2026-01-03T00:00:00.000Z",
         },
       ],
     });
-    clientWith(vi.fn().mockResolvedValue({ id: "uuid-1", comments }));
-
-    const result = await new LinearTicketProvider().fetchTicketComments("DS-1", baseConfig());
-
-    expect(result).toEqual([
-      { author: "Matan", body: "yes", createdAt: "2026-01-02T00:00:00.000Z" },
+    expect(request.mock.calls.map((c) => c[1])).toEqual([
+      { id: "DS-1", after: undefined },
+      { id: "DS-1", after: "cur-1" },
     ]);
+  });
+
+  it("calls a ticket that lost its label, or is done or canceled, not actionable", async () => {
+    for (const issue of [{ labels: ["bug"] }, { state: "completed" }, { state: "canceled" }]) {
+      clientWith(vi.fn(), vi.fn().mockResolvedValue(page([], { hasNextPage: false }, issue)));
+      const thread = await new LinearTicketProvider().fetchTicketThread("DS-1", baseConfig());
+      expect(thread?.actionable).toBe(false);
+    }
   });
 
   it("treats an unknown identifier as no issue", async () => {
     const notFound = Object.assign(new Error("Entity not found: Issue"), { type: "InvalidInput" });
-    const { createComment } = clientWith(vi.fn().mockRejectedValue(notFound));
+    const { request } = clientWith(
+      vi.fn().mockRejectedValue(notFound),
+      vi.fn().mockRejectedValue(notFound),
+    );
 
-    await new LinearTicketProvider().addComment("DS-404", "hello", baseConfig());
-
-    expect(createComment).not.toHaveBeenCalled();
+    expect(await new LinearTicketProvider().addComment("DS-404", "hello", baseConfig())).toBe(
+      undefined,
+    );
+    expect(request).not.toHaveBeenCalled();
+    expect(await new LinearTicketProvider().fetchTicketThread("DS-404", baseConfig())).toBeNull();
     expect(await new LinearTicketProvider().fetchTicketComments("DS-404", baseConfig())).toEqual(
       [],
     );

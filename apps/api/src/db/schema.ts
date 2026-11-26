@@ -1533,6 +1533,30 @@ export const ticketSyncClaims = pgTable(
   (table) => [primaryKey({ columns: [table.ticketSource, table.ticketExternalId, table.repoUrl] })],
 );
 
+/**
+ * Comments on a task's ticket that Optio tracks by their stable id: its own
+ * (`optio`), and human replies it acts on (`new` → `queued` → `done`).
+ */
+export const ticketReplies = pgTable(
+  "ticket_replies",
+  {
+    taskId: uuid("task_id")
+      .notNull()
+      .references(() => workRuns.id, { onDelete: "cascade" }),
+    commentId: text("comment_id").notNull(),
+    threadId: text("thread_id"),
+    author: text("author").notNull(),
+    body: text("body").notNull(),
+    context: text("context"),
+    commentedAt: timestamp("commented_at", { withTimezone: true }).notNull(),
+    state: text("state").$type<"optio" | "new" | "queued" | "done">().notNull(),
+    kind: text("kind").$type<"answer" | "follow_up">(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.taskId, table.commentId] })],
+);
+
 // ── API Keys (CLI personal access tokens + user-created keys) ─────────────────
 
 export const apiKeys = pgTable(

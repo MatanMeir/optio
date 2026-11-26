@@ -1,4 +1,4 @@
-import { LinearClient } from "@linear/sdk";
+import { LinearClient, parseLinearError, type LinearErrorRaw } from "@linear/sdk";
 import {
   TicketSource,
   DEFAULT_TICKET_LABEL,
@@ -7,7 +7,39 @@ import {
   type TicketComment,
   type TicketProviderConfig,
 } from "@optio/shared";
-import type { TicketImage, TicketProvider } from "./types.js";
+import type { TicketImage, TicketProvider, TicketThread } from "./types.js";
+
+const MAX_COMMENT_PAGES = 20;
+const THREAD_QUERY = `query OptioTicketThread($id: String!, $after: String) {
+  issue(id: $id) {
+    state { type }
+    labels { nodes { name } }
+    comments(first: 100, after: $after) {
+      nodes { id body createdAt parent { id } user { name displayName } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}`;
+const COMMENT_CREATE = `mutation OptioComment($input: CommentCreateInput!) {
+  commentCreate(input: $input) { comment { id } }
+}`;
+
+interface ThreadPage {
+  issue: {
+    state: { type: string } | null;
+    labels: { nodes: { name: string }[] };
+    comments: {
+      nodes: {
+        id: string;
+        body: string;
+        createdAt: string;
+        parent: { id: string } | null;
+        user: { name?: string; displayName?: string } | null;
+      }[];
+      pageInfo: { hasNextPage: boolean; endCursor?: string };
+    };
+  };
+}
 
 const LINEAR_UPLOAD_URL = /https:\/\/uploads\.linear\.app\/[^\s)"'<>\]]+/g;
 const MAX_TICKET_IMAGES = 10;
@@ -27,6 +59,19 @@ export interface LinearProviderConfig extends TicketProviderConfig {
   label?: string;
   /** Max pages to fetch (default: DEFAULT_MAX_TICKET_PAGES). Set to prevent runaway pagination. */
   maxPages?: number;
+}
+
+/** A raw GraphQL call, its errors typed the way the SDK's own calls type them. */
+async function request<T>(
+  client: LinearClient,
+  query: string,
+  variables: Record<string, unknown>,
+): Promise<T> {
+  try {
+    return await client.client.request<T, Record<string, unknown>>(query, variables);
+  } catch (err) {
+    throw parseLinearError(err as LinearErrorRaw);
+  }
 }
 
 function asLinearConfig(config: TicketProviderConfig): LinearProviderConfig {
@@ -94,25 +139,46 @@ export class LinearTicketProvider implements TicketProvider {
     ticketId: string,
     config: TicketProviderConfig,
   ): Promise<TicketComment[]> {
+    return (await this.fetchTicketThread(ticketId, config))?.comments ?? [];
+  }
+
+  async fetchTicketThread(
+    ticketId: string,
+    config: TicketProviderConfig,
+  ): Promise<TicketThread | null> {
     const linearConfig = asLinearConfig(config);
     const client = new LinearClient({ apiKey: linearConfig.apiKey });
-
-    const issue = await this.findIssueByIdentifier(client, ticketId);
-    if (!issue) return [];
-
-    const comments = await issue.comments({ first: 30 });
-    const results: TicketComment[] = [];
-
-    for (const c of comments.nodes) {
-      const user = await c.user;
-      results.push({
-        author: user?.name ?? user?.displayName ?? "unknown",
-        body: c.body,
-        createdAt: typeof c.createdAt === "string" ? c.createdAt : c.createdAt.toISOString(),
-      });
+    const label = linearConfig.label ?? DEFAULT_TICKET_LABEL;
+    const comments: TicketComment[] = [];
+    let actionable = false;
+    let after: string | undefined;
+    for (let page = 0; page < MAX_COMMENT_PAGES; page++) {
+      let data: ThreadPage;
+      try {
+        data = await request<ThreadPage>(client, THREAD_QUERY, { id: ticketId, after });
+      } catch (err) {
+        if ((err as { type?: string }).type === "InvalidInput") return null;
+        throw err;
+      }
+      const { issue } = data;
+      if (page === 0) {
+        actionable =
+          issue.labels.nodes.some((l) => l.name === label) &&
+          !["completed", "canceled"].includes(issue.state?.type ?? "");
+      }
+      for (const c of issue.comments.nodes) {
+        comments.push({
+          id: c.id,
+          parentId: c.parent?.id,
+          author: c.user?.name ?? c.user?.displayName ?? "unknown",
+          body: c.body,
+          createdAt: c.createdAt,
+        });
+      }
+      if (!issue.comments.pageInfo.hasNextPage) return { actionable, comments };
+      after = issue.comments.pageInfo.endCursor;
     }
-
-    return results;
+    throw new Error(`Linear issue ${ticketId} has more than ${MAX_COMMENT_PAGES * 100} comments`);
   }
 
   async fetchTicketState(
@@ -170,17 +236,24 @@ export class LinearTicketProvider implements TicketProvider {
     return images;
   }
 
-  async addComment(ticketId: string, comment: string, config: TicketProviderConfig): Promise<void> {
+  async addComment(
+    ticketId: string,
+    comment: string,
+    config: TicketProviderConfig,
+    parentId?: string,
+  ): Promise<string | void> {
     const linearConfig = asLinearConfig(config);
     const client = new LinearClient({ apiKey: linearConfig.apiKey });
 
     const issue = await this.findIssueByIdentifier(client, ticketId);
     if (!issue) return;
 
-    await client.createComment({
-      issueId: issue.id,
-      body: comment,
-    });
+    const data = await request<{ commentCreate: { comment: { id: string } } }>(
+      client,
+      COMMENT_CREATE,
+      { input: { issueId: issue.id, body: comment, ...(parentId ? { parentId } : {}) } },
+    );
+    return data.commentCreate.comment.id;
   }
 
   async updateState(

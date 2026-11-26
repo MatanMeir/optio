@@ -12,6 +12,7 @@ import { tasks } from "../db/schema.js";
 import * as taskService from "./task-service.js";
 import { getGitPlatformForRepo } from "./git-token-service.js";
 import { OPTIO_COMMENT, redactSecrets } from "./ticket-sync-service.js";
+import { ticketRepliesQueued } from "./ticket-replies.js";
 import { TEXT_LIMITS, clip } from "./text-limits.js";
 import { logger } from "../logger.js";
 
@@ -151,6 +152,7 @@ export async function fixReviewComments(
   if (Object.keys(state.reviewCommentsOpen ?? {}).length > 0) return;
   if (state.reviewCommentsRetryAfter && Date.now() < Date.parse(state.reviewCommentsRetryAfter))
     return;
+  if (await ticketRepliesQueued(task.id)) return;
   const [inline, conversation] = await Promise.all([
     platform.getInlineComments(ri, prNumber),
     platform.getIssueComments(ri, prNumber),
@@ -174,18 +176,20 @@ export async function fixReviewComments(
     return;
   }
 
-  await saveState(task.id, {
-    reviewCommentsHandledUpTo: newest,
-    reviewCommentsHandledBefore: state.reviewCommentsHandledUpTo ?? null,
-    reviewCommentRounds: rounds,
-    reviewCommentsOpen: Object.fromEntries(feedback.map((f) => [f.id, f.author])),
-  });
+  // Out of pr_opened before the round is saved: a ticket-reply run queued
+  // meanwhile makes this fail, and leaves no round open without its run.
   await taskService.transitionTask(
     task.id,
     TaskState.NEEDS_ATTENTION,
     "review_comments",
     `${feedback.length} review comment(s) to address`,
   );
+  await saveState(task.id, {
+    reviewCommentsHandledUpTo: newest,
+    reviewCommentsHandledBefore: state.reviewCommentsHandledUpTo ?? null,
+    reviewCommentRounds: rounds,
+    reviewCommentsOpen: Object.fromEntries(feedback.map((f) => [f.id, f.author])),
+  });
   await taskService.transitionTask(task.id, TaskState.QUEUED, "auto_resume_review_comments");
   const { taskQueue } = await import("../workers/task-worker.js");
   await taskQueue.add(

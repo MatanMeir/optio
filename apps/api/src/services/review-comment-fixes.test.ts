@@ -44,6 +44,11 @@ vi.mock("./ticket-sync-service.js", () => ({
   redactSecrets: (s: string) => s.replace(/github_pat_\w+/g, "[redacted]"),
 }));
 
+const ticketRepliesQueued = vi.fn(async () => false);
+vi.mock("./ticket-replies.js", () => ({
+  ticketRepliesQueued: (...a: unknown[]) => ticketRepliesQueued(...(a as [])),
+}));
+
 const queueAdd = vi.fn();
 vi.mock("../workers/task-worker.js", () => ({
   taskQueue: { add: (...a: unknown[]) => queueAdd(...a) },
@@ -205,6 +210,27 @@ describe("fixReviewComments", () => {
       [],
     );
     expect(platform.getInlineComments).not.toHaveBeenCalled();
+    expect(queueAdd).not.toHaveBeenCalled();
+  });
+
+  it("doesn't start a round while a run for ticket replies is queued or under way", async () => {
+    ticketRepliesQueued.mockResolvedValueOnce(true);
+    platform.getInlineComments.mockResolvedValue([comment(minutesAgo(5))]);
+    await fixReviewComments(task(), platform as never, {} as never, pr, [fridasReview]);
+    expect(ticketRepliesQueued).toHaveBeenCalledWith("task-1");
+    expect(metadataPatches).toEqual([]);
+    expect(transitionTask).not.toHaveBeenCalled();
+  });
+
+  it("leaves pr_opened before it saves the round, so a lost race leaves no round open", async () => {
+    transitionTask.mockRejectedValueOnce(
+      new Error("Invalid state transition: queued -> needs_attention"),
+    );
+    platform.getInlineComments.mockResolvedValue([comment(minutesAgo(5))]);
+    await expect(
+      fixReviewComments(task(), platform as never, {} as never, pr, [fridasReview]),
+    ).rejects.toThrow("Invalid state transition");
+    expect(metadataPatches).toEqual([]);
     expect(queueAdd).not.toHaveBeenCalled();
   });
 

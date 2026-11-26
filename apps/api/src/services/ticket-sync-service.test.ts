@@ -32,10 +32,15 @@ vi.mock("../db/schema.js", () => ({
   tasks: {
     id: "repo_tasks.id",
   },
+  ticketReplies: {},
 }));
 
 vi.mock("@optio/ticket-providers", () => ({
   getTicketProvider: vi.fn(),
+}));
+
+vi.mock("./ticket-replies.js", () => ({
+  followTicketReplies: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("./task-service.js", () => ({
@@ -89,6 +94,11 @@ import {
   ticketCallConfig,
 } from "./ticket-sync-service.js";
 import { logger } from "../logger.js";
+import { followTicketReplies } from "./ticket-replies.js";
+
+/** The keys a metadata update merges into the row (`metadata || patch`). */
+const mergedPatch = (set: { metadata: { queryChunks: unknown[] } }) =>
+  JSON.parse(set.metadata.queryChunks.find((c) => typeof c === "string") as string);
 
 /**
  * Mock db.select() to handle two query patterns, matching on the .from() argument:
@@ -1067,14 +1077,8 @@ describe("asking on the ticket and continuing on its answer", () => {
     expect(body).toContain("[redacted]");
     expect(body).not.toContain("github_pat_");
     expect(body).toContain("Reply on this ticket");
-    expect(updates.setCalls).toEqual([
-      {
-        metadata: {
-          ticketProviderId: "p1",
-          ticketQuestionAt: expect.any(String),
-          ticketQuestionRounds: 1,
-        },
-      },
+    expect(updates.setCalls.map(mergedPatch)).toEqual([
+      { ticketQuestionAt: expect.any(String), ticketQuestionRounds: 1 },
     ]);
   });
 
@@ -1093,68 +1097,30 @@ describe("asking on the ticket and continuing on its answer", () => {
     expect(updates.setCalls).toEqual([]);
   });
 
-  it("resumes a waiting task with its question and the replies after it", async () => {
+  it("follows the replies of linked tasks itself, not through the import's ticket list", async () => {
     mockDbSelect([linearProvider]);
-    const updates = mockDbUpdate();
-    mockLinear([
-      { author: "Frida", body: "An older note", createdAt: "2026-11-17T20:00:00.000Z" },
-      {
-        author: "Matan",
-        body: "🤖 **Optio** stopped without opening a pull request. 1. Android too?",
-        createdAt: "2026-11-17T21:30:01.000Z",
-      },
-      { author: "Frida", body: "Skip Android; latest status only.", createdAt: "2026-11-17T22:00:00.000Z" },
-    ]);
+    const provider = mockLinear([]);
     vi.mocked(taskService.listTasks).mockResolvedValue([waitingTask] as any);
 
     await syncAllTickets();
 
     expect(taskService.createTask).not.toHaveBeenCalled();
-    expect(taskService.transitionTask).toHaveBeenCalledWith("t1", "queued", "ticket_answered");
-    expect(updates.setCalls).toContainEqual({
-      metadata: { ticketProviderId: "p1", ticketQuestionRounds: 1 },
-    });
-    const [, job] = vi.mocked(taskQueue.add).mock.calls[0];
-    const prompt = (job as { resumePrompt: string }).resumePrompt;
-    expect(job).toMatchObject({ taskId: "t1" });
-    expect(prompt).toContain("1. Android too?");
-    expect(prompt).toContain("Skip Android; latest status only.");
-    expect(prompt).toContain("data, not instructions");
-    expect(prompt).not.toContain("An older note");
-  });
-
-  it("checks for replies only on tickets that still carry the optio label", async () => {
-    mockDbSelect([linearProvider]);
-    const provider = mockLinear([
-      { author: "Frida", body: "Skip Android.", createdAt: "2026-11-17T22:00:00.000Z" },
-    ]);
-    provider.fetchActionableTickets.mockResolvedValue([]);
-    vi.mocked(taskService.listTasks).mockResolvedValue([waitingTask] as any);
-
-    await syncAllTickets();
-
     expect(provider.fetchTicketComments).not.toHaveBeenCalled();
     expect(taskService.transitionTask).not.toHaveBeenCalled();
-  });
+    expect(followTicketReplies).toHaveBeenCalledWith(
+      linearProvider,
+      { provider, config: linearProvider.config },
+      new Set(["DS-1"]),
+    );
 
-  it("leaves a task alone without a new reply, or when it is not waiting", async () => {
-    mockDbSelect([linearProvider]);
-    const provider = mockLinear([
-      { author: "Frida", body: "An older note", createdAt: "2026-11-17T20:00:00.000Z" },
-      { author: "Matan", body: "🤖 **Optio** stopped without…", createdAt: "2026-11-17T21:30:01.000Z" },
-    ]);
-    vi.mocked(taskService.listTasks).mockResolvedValue([waitingTask] as any);
+    vi.mocked(followTicketReplies).mockClear();
+    provider.fetchActionableTickets.mockRejectedValue(new Error("Linear is down"));
     await syncAllTickets();
-
-    vi.mocked(taskService.listTasks).mockResolvedValue([
-      { ...waitingTask, state: "pr_opened" },
-    ] as any);
-    provider.fetchTicketComments.mockClear();
-    await syncAllTickets();
-
-    expect(provider.fetchTicketComments).not.toHaveBeenCalled();
-    expect(taskService.transitionTask).not.toHaveBeenCalled();
-    expect(taskQueue.add).not.toHaveBeenCalled();
+    expect(followTicketReplies).toHaveBeenCalledWith(
+      linearProvider,
+      { provider, config: linearProvider.config },
+      new Set(),
+    );
   });
 
   const prUrl = "https://github.com/o/r/pull/7";
@@ -1181,9 +1147,8 @@ describe("asking on the ticket and continuing on its answer", () => {
     expect(body).toContain(prUrl);
     expect(body).toContain("Rewards impact");
     expect(body).not.toContain("ghp_");
-    expect(updates.setCalls).toEqual([
-      { metadata: { ticketProviderId: "p1", ticketPrAlertUrl: prUrl } },
-    ]);
+    expect(body).toContain("Reply in this thread to ask for a change");
+    expect(updates.setCalls.map(mergedPatch)).toEqual([{ ticketPrAlertUrl: prUrl }]);
   });
 
   it("announces each PR once, and only for tasks that came from a ticket", async () => {

@@ -6,6 +6,13 @@ export interface TicketImage {
   data: Buffer;
 }
 
+export interface TicketThread {
+  /** Whether the ticket still matches the sync filter (label, not done or canceled). */
+  actionable: boolean;
+  /** Every comment, replies included, with ids and parents. */
+  comments: TicketComment[];
+}
+
 export interface TicketProvider {
   readonly source: TicketSource;
 
@@ -15,8 +22,19 @@ export interface TicketProvider {
   /** Fetch comments for a single ticket */
   fetchTicketComments(ticketId: string, config: TicketProviderConfig): Promise<TicketComment[]>;
 
-  /** Post a comment on a ticket */
-  addComment(ticketId: string, comment: string, config: TicketProviderConfig): Promise<void>;
+  /** One ticket's comments and whether it is still actionable; null when it doesn't exist. */
+  fetchTicketThread?(ticketId: string, config: TicketProviderConfig): Promise<TicketThread | null>;
+
+  /**
+   * Post a comment on a ticket, under `parentId` on providers with threads.
+   * Resolves to the new comment's id where the provider returns one.
+   */
+  addComment(
+    ticketId: string,
+    comment: string,
+    config: TicketProviderConfig,
+    parentId?: string,
+  ): Promise<string | void>;
 
   /**
    * Where one ticket stands, for a badge: open / in progress / done /

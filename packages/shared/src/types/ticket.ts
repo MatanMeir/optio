@@ -7,6 +7,10 @@ export enum TicketSource {
 }
 
 export interface TicketComment {
+  /** Stable across reads, where the provider has comment ids. */
+  id?: string;
+  /** The comment this one replies to, on providers with threads. */
+  parentId?: string;
   author: string;
   body: string;
   createdAt: string;

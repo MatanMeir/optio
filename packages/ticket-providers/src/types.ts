@@ -1,9 +1,17 @@
 import type { Ticket, TicketComment, TicketSource, TicketProviderConfig } from "@optio/shared";
 
-export interface TicketImage {
-  name: string;
+/** A file a ticket links to: downloaded with the provider's credentials, or why it couldn't be. */
+export interface TicketAttachment {
+  /** The link as the ticket has it. */
   sourceUrl: string;
-  data: Buffer;
+  /** What the ticket calls the file: the link's text, else the server's file name. */
+  label: string;
+  /** Path-safe and unique among the run's attachments, with an extension. */
+  name: string;
+  contentType?: string;
+  data?: Buffer;
+  sha256?: string;
+  error?: string;
 }
 
 export interface TicketThread {
@@ -46,11 +54,11 @@ export interface TicketProvider {
   ): Promise<"open" | "in_progress" | "done" | "canceled">;
 
   /**
-   * The images a ticket body links to that need the provider's credentials to
-   * open, downloaded so an agent without them can see the images. Best-effort:
-   * an image that can't be downloaded is left out.
+   * The files `text` links to that need the provider's credentials to open,
+   * downloaded so an agent without them can use them. One entry per file; a
+   * file that can't be downloaded says why instead of being left out.
    */
-  fetchTicketImages?(body: string, config: TicketProviderConfig): Promise<TicketImage[]>;
+  fetchTicketAttachments?(text: string, config: TicketProviderConfig): Promise<TicketAttachment[]>;
 
   /** Update ticket state */
   updateState(

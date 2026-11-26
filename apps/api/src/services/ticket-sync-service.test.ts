@@ -88,7 +88,7 @@ import { getRepoByUrl } from "./repo-service.js";
 import {
   announcePrOnTicket,
   askOnTicket,
-  fetchTaskTicketImages,
+  fetchTaskTicketAttachments,
   redactSecrets,
   syncAllTickets,
   ticketCallConfig,
@@ -960,10 +960,10 @@ describe("GitLab group ticket calls", () => {
   });
 });
 
-describe("fetchTaskTicketImages", () => {
+describe("fetchTaskTicketAttachments", () => {
   const linearProvider = { id: "p1", source: "linear", config: { teamId: "t" }, enabled: true };
   const task = {
-    prompt: "Fix it ![x](https://uploads.linear.app/o/1/f)",
+    prompt: "Fix it [cashout (new).riv](https://uploads.linear.app/o/1/f)",
     ticketSource: "linear",
     metadata: { ticketUrl: "https://linear.app/o/issue/DS-1", ticketProviderId: "p1" },
   };
@@ -972,41 +972,53 @@ describe("fetchTaskTicketImages", () => {
     vi.clearAllMocks();
   });
 
-  it("downloads with the credentials of the provider the task came from", async () => {
+  it("downloads with the credentials of the provider the task came from, from its prompt and the run's", async () => {
     mockDbSelect([linearProvider]);
     vi.mocked(retrieveSecret).mockResolvedValueOnce(JSON.stringify({ apiKey: "lin_key" }));
-    const image = {
-      name: "1.png",
+    const riv = {
+      label: "cashout (new).riv",
+      name: "cashout-new.riv",
       sourceUrl: "https://uploads.linear.app/o/1/f",
-      data: Buffer.from([1]),
+      data: Buffer.from("RIVE"),
     };
-    const fetchTicketImages = vi.fn().mockResolvedValue([image]);
-    vi.mocked(getTicketProvider).mockReturnValue({ fetchTicketImages } as any);
+    const fetchTicketAttachments = vi.fn().mockResolvedValue([riv]);
+    vi.mocked(getTicketProvider).mockReturnValue({ fetchTicketAttachments } as any);
+    const reply = "#### Reply c9 by Frida\n> New file: [v2.riv](https://uploads.linear.app/o/2/g)";
 
-    await expect(fetchTaskTicketImages(task)).resolves.toEqual([image]);
+    await expect(fetchTaskTicketAttachments(task, reply)).resolves.toEqual([riv]);
     expect(retrieveSecret).toHaveBeenCalledWith("ticket-provider:p1", "ticket-provider");
-    expect(fetchTicketImages).toHaveBeenCalledWith(task.prompt, { teamId: "t", apiKey: "lin_key" });
+    expect(fetchTicketAttachments).toHaveBeenCalledWith(`${task.prompt}\n\n${reply}`, {
+      teamId: "t",
+      apiKey: "lin_key",
+    });
   });
 
   it("is empty for a task that did not come from a provider", async () => {
     mockDbSelect([linearProvider]);
-    await expect(fetchTaskTicketImages({ ...task, metadata: {} })).resolves.toEqual([]);
+    await expect(fetchTaskTicketAttachments({ ...task, metadata: {} })).resolves.toEqual([]);
     expect(db.select).not.toHaveBeenCalled();
   });
 
-  it("is empty when the provider is gone, another source, or the download fails", async () => {
+  it("is empty when the provider is gone or another source, and says so when reading fails", async () => {
     mockDbSelect([]);
-    await expect(fetchTaskTicketImages(task)).resolves.toEqual([]);
+    await expect(fetchTaskTicketAttachments(task)).resolves.toEqual([]);
 
     mockDbSelect([{ ...linearProvider, source: "jira" }]);
-    await expect(fetchTaskTicketImages(task)).resolves.toEqual([]);
+    await expect(fetchTaskTicketAttachments(task)).resolves.toEqual([]);
 
     mockDbSelect([linearProvider]);
     vi.mocked(retrieveSecret).mockResolvedValueOnce(JSON.stringify({ apiKey: "lin_key" }));
     vi.mocked(getTicketProvider).mockReturnValue({
-      fetchTicketImages: vi.fn().mockRejectedValue(new Error("network down")),
+      fetchTicketAttachments: vi.fn().mockRejectedValue(new Error("network down")),
     } as any);
-    await expect(fetchTaskTicketImages(task)).resolves.toEqual([]);
+    await expect(fetchTaskTicketAttachments(task)).resolves.toEqual([
+      {
+        sourceUrl: "",
+        label: "the ticket's attachments",
+        name: "",
+        error: "couldn't be read: network down",
+      },
+    ]);
     expect(logger.warn).toHaveBeenCalled();
   });
 });
@@ -1169,5 +1181,32 @@ describe("asking on the ticket and continuing on its answer", () => {
 
     expect(provider.addComment).not.toHaveBeenCalled();
     expect(updates.setCalls).toEqual([]);
+  });
+
+  it("names the attachments Optio couldn't use when it asks, and when a PR opens without them", async () => {
+    mockDbSelect([linearProvider]);
+    mockDbUpdate();
+    const provider = mockLinear([]);
+    const ticketAttachmentsMissing = [
+      {
+        name: "cashout-new.riv",
+        label: "cashout (new).riv",
+        reason: "the server answered HTTP 401",
+      },
+    ];
+    vi.mocked(taskService.getTask).mockResolvedValue({
+      ...waitingTask,
+      metadata: { ticketProviderId: "p1", ticketAttachmentsMissing },
+    } as any);
+
+    await askOnTicket("t1", "Blocked: the ticket's cashout (new).riv couldn't be downloaded.");
+    await announcePrOnTicket("t1", prUrl, "Built the rest.");
+
+    for (const [, body] of provider.addComment.mock.calls) {
+      expect(body).toContain(
+        "**Attachments Optio couldn't use:** `cashout (new).riv` (the server answered HTTP 401).",
+      );
+    }
+    expect(provider.addComment).toHaveBeenCalledTimes(2);
   });
 });

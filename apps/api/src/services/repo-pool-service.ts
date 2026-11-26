@@ -47,6 +47,7 @@ import {
 import { removeRunHome, runHome } from "../utils/harness-config.js";
 import { restrictedAgentNetworkPolicy } from "../utils/agent-network-policy.js";
 import { resolveSecretsForSetup, workspaceRestrictsPodSecrets } from "./secret-service.js";
+import { TICKET_ATTACHMENTS_DIR } from "./ticket-attachments.js";
 
 /** The run env a repo pod starts with: git sign-in and the repo's setup. */
 const POD_ENV_KEYS = [
@@ -783,41 +784,59 @@ async function createRepoPodViaStatefulSet(
   }
 }
 
-export const TICKET_IMAGES_DIR = ".optio/ticket-images";
-
 const taskInputsDir = (taskId: string) => `/workspace/.task-inputs/${taskId}`;
 
 /**
  * Stages files for a task in its pod, one exec each with the bytes over
- * stdin (the start script travels as one argument, too small for images);
- * the start script moves them into the worktree's `TICKET_IMAGES_DIR`.
+ * stdin (the start script travels as one argument, too small for files); the
+ * start script moves them into the worktree's `TICKET_ATTACHMENTS_DIR`. Each
+ * copy is checked against its sha256 in the pod. Returns the files that
+ * could not be staged, with why: the run's agent is told, not left guessing.
  */
-async function stageTaskInputs(
-  handle: ContainerHandle,
+export async function stageTaskInputs(
+  pod: RepoPod,
   taskId: string,
-  files: { name: string; data: Buffer }[],
-): Promise<void> {
+  files: { name: string; data: Buffer; sha256: string }[],
+): Promise<{ name: string; reason: string }[]> {
   const rt = getRuntime();
+  const handle: ContainerHandle = { id: pod.podId ?? pod.podName!, name: pod.podName! };
   const dir = taskInputsDir(taskId);
+  const failures: { name: string; reason: string }[] = [];
   for (const [i, file] of files.entries()) {
     const path = shellQuote(`${dir}/${file.name}`);
     const prepare = i === 0 ? `rm -rf ${shellQuote(dir)} && ` : "";
-    const session = await rt.exec(
-      handle,
-      ["bash", "-c", `${prepare}mkdir -p ${shellQuote(dir)} && cat > ${path} && echo staged`],
-      { tty: false },
-    );
-    session.stdin.end(file.data);
     let out = "";
     try {
-      for await (const chunk of session.stdout as AsyncIterable<Buffer | string>) {
-        out += chunk.toString();
+      const session = await rt.exec(
+        handle,
+        [
+          "bash",
+          "-c",
+          `${prepare}mkdir -p ${shellQuote(dir)} && cat > ${path} && sha256sum ${path}`,
+        ],
+        { tty: false },
+      );
+      session.stdin.end(file.data);
+      try {
+        for await (const chunk of session.stdout as AsyncIterable<Buffer | string>) {
+          out += chunk.toString();
+        }
+      } finally {
+        session.close();
       }
-    } finally {
-      session.close();
+    } catch (err) {
+      out = err instanceof Error ? err.message : String(err);
     }
-    if (!out.includes("staged")) throw new Error(`Could not stage ${file.name} for task ${taskId}`);
+    const copied = out.trim().split(/\s+/)[0];
+    if (copied === file.sha256) continue;
+    failures.push({
+      name: file.name,
+      reason: /^[0-9a-f]{64}$/.test(copied)
+        ? "the copy in the workspace doesn't match the download"
+        : `the workspace refused it: ${out.trim().split("\n")[0] || "no answer from the pod"}`,
+    });
   }
+  return failures;
 }
 
 export interface TaskScriptOptions {
@@ -984,7 +1003,7 @@ function taskSetupLines(
     `echo "${runToken}" > /workspace/tasks/${taskId}/.optio-run-token`,
     `export OPTIO_TASK_ID="${taskId}"`,
     `if [ -d ${shellQuote(taskInputsDir(taskId))} ]; then`,
-    `  rm -rf ${TICKET_IMAGES_DIR} && mkdir -p .optio && mv ${shellQuote(taskInputsDir(taskId))} ${TICKET_IMAGES_DIR}`,
+    `  rm -rf ${TICKET_ATTACHMENTS_DIR} && mkdir -p .optio && mv ${shellQuote(taskInputsDir(taskId))} ${TICKET_ATTACHMENTS_DIR}`,
     `fi`,
     ...WRITE_SETUP_FILES,
     ...commitTrailerHookSetup(),
@@ -1040,7 +1059,6 @@ export async function startTaskInRepoPod(
     resetWorktree?: boolean;
     clearFiles?: string[];
     initialStdin: string;
-    ticketImages?: { name: string; data: Buffer }[];
   },
 ): Promise<RunStartResult> {
   return withSpan(
@@ -1066,7 +1084,6 @@ export async function startTaskInRepoPod(
           .set({ worktreeState: "active", lastPodId: pod.id, updatedAt: new Date() })
           .where(eq(tasks.id, taskId));
 
-        if (opts.ticketImages?.length) await stageTaskInputs(handle, taskId, opts.ticketImages);
         const script = buildTaskStartScript(taskId, env, agentCommand, {
           resetWorktree: opts.resetWorktree,
           clearFiles: opts.clearFiles,

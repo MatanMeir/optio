@@ -41,6 +41,12 @@ import { tasks, workRuns } from "../db/schema.js";
 import { eq, sql, and } from "drizzle-orm";
 import * as taskService from "../services/task-service.js";
 import * as repoPool from "../services/repo-pool-service.js";
+import {
+  attachmentsSection,
+  missingAttachments,
+  withAttachmentsSection,
+  withLocalPaths,
+} from "../services/ticket-attachments.js";
 import { publishEvent } from "../services/event-bus.js";
 import {
   resolveSecretsForTask,
@@ -341,7 +347,7 @@ export function startTaskWorker() {
         const { ticketRepliesPrompt } = await import("../services/ticket-replies.js");
         const replyPrompt =
           reviewOverride || task.taskType === "review" ? "" : await ticketRepliesPrompt(task);
-        const runPrompt = [resumePrompt, replyPrompt].filter(Boolean).join("\n\n---\n\n");
+        let runPrompt = [resumePrompt, replyPrompt].filter(Boolean).join("\n\n---\n\n");
         const onPrBranch = restartFromBranch || (!!replyPrompt && !!task.prUrl);
 
         // Get agent adapter and build config
@@ -468,17 +474,12 @@ export function startTaskWorker() {
           ...trace.promptVars,
         });
 
-        const { fetchTaskTicketImages } = await import("../services/ticket-sync-service.js");
-        const ticketImages = reviewOverride ? [] : await fetchTaskTicketImages(task);
-        let taskBody = task.prompt;
-        for (const image of ticketImages) {
-          taskBody = taskBody
-            .split(image.sourceUrl)
-            .join(`${repoPool.TICKET_IMAGES_DIR}/${image.name}`);
-        }
-        if (ticketImages.length > 0) {
-          taskBody += `\n\nThe ticket's images are saved in \`${repoPool.TICKET_IMAGES_DIR}/\` (${ticketImages.map((i) => i.name).join(", ")}). Open them to see them.`;
-        }
+        const { fetchTaskTicketAttachments } = await import("../services/ticket-sync-service.js");
+        const ticketAttachments = reviewOverride
+          ? []
+          : await fetchTaskTicketAttachments(task, runPrompt);
+        const taskBody = withLocalPaths(task.prompt, ticketAttachments);
+        runPrompt = withLocalPaths(runPrompt, ticketAttachments);
         const taskFileContent = renderTaskFile({
           taskTitle: task.title,
           taskBody,
@@ -781,6 +782,27 @@ export function startTaskWorker() {
           }
         }
 
+        // The ticket's files go into the pod before the agent is told what it
+        // has: a file that didn't arrive is named as missing, not implied.
+        const stagingFailures = await repoPool.stageTaskInputs(
+          pod,
+          task.id,
+          ticketAttachments.flatMap((a) =>
+            a.data ? [{ name: a.name, data: a.data, sha256: a.sha256! }] : [],
+          ),
+        );
+        const missing = missingAttachments(ticketAttachments, stagingFailures);
+        const prompts = withAttachmentsSection(attachmentsSection(ticketAttachments, missing), {
+          initial: allEnv.OPTIO_PROMPT ?? "",
+          run: runPrompt,
+        });
+        allEnv.OPTIO_PROMPT = prompts.initial;
+        runPrompt = prompts.run;
+        if (ticketAttachments.length > 0 || task.metadata?.ticketAttachmentsMissing) {
+          await mergeTaskMetadata(taskId, { ticketAttachmentsMissing: missing });
+        }
+        if (missing.length > 0) log.warn({ missing }, "Ticket attachments the agent won't have");
+
         // Build the agent command based on type. `pr_review` no longer
         // exists as a tasks.taskType — external PR reviews run under
         // pr_review_runs via pr-review-worker.ts.
@@ -813,7 +835,6 @@ export function startTaskWorker() {
             task.agentType === "claude-code"
               ? buildInitialClaudeStreamMessage(allEnv.OPTIO_PROMPT ?? "")
               : "",
-          ticketImages,
         });
         slotHeld = true;
         if (started.output.trim()) {
@@ -988,18 +1009,23 @@ interface TaskRunContext {
   runStartedAt: Date;
 }
 
+async function mergeTaskMetadata(taskId: string, patch: Record<string, unknown>): Promise<void> {
+  await db
+    .update(tasks)
+    .set({
+      metadata: sql`COALESCE(${tasks.metadata}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
+    })
+    .where(eq(tasks.id, taskId));
+}
+
 async function rememberRunContext(taskId: string, ctx: TaskRunContext): Promise<void> {
-  const patch = JSON.stringify({
+  await mergeTaskMetadata(taskId, {
     run: {
       isReviewTask: ctx.isReviewTask,
       isPlanningRun: ctx.isPlanningRun,
       runStartedAt: ctx.runStartedAt.toISOString(),
     },
   });
-  await db
-    .update(tasks)
-    .set({ metadata: sql`COALESCE(${tasks.metadata}, '{}'::jsonb) || ${patch}::jsonb` })
-    .where(eq(tasks.id, taskId));
 }
 
 function recallRunContext(task: typeof tasks.$inferSelect): TaskRunContext {

@@ -1,7 +1,11 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { ticketProviders, repos, ticketSyncClaims, tasks, ticketReplies } from "../db/schema.js";
-import { getTicketProvider, type TicketImage, type TicketProvider } from "@optio/ticket-providers";
+import {
+  getTicketProvider,
+  type TicketAttachment,
+  type TicketProvider,
+} from "@optio/ticket-providers";
 import type { TicketSource } from "@optio/shared";
 import { TaskState, normalizeRepoUrl, parseIntEnv } from "@optio/shared";
 import * as taskService from "./task-service.js";
@@ -12,6 +16,7 @@ import { logger } from "../logger.js";
 import { buildCommentsSection } from "./ticket-context.js";
 import { TEXT_LIMITS, clip } from "./text-limits.js";
 import { recordAuthEvent } from "./auth-failure-detector.js";
+import { missingAttachmentsNote, type MissingAttachment } from "./ticket-attachments.js";
 
 /** Auto-disable a provider after this many consecutive failures. */
 const MAX_CONSECUTIVE_FAILURES = 5;
@@ -128,11 +133,7 @@ async function loadTicketProviderConfig(
   return mergedConfig;
 }
 
-/**
- * The images a ticket-created task's body links to, downloaded with the
- * credentials of the provider it came from. Best-effort: [] when the task
- * did not come from a provider or the download fails.
- */
+/** The provider a ticket-created task came from, with its credentials; null otherwise. */
 export async function taskTicketProvider(task: { ticketSource: string | null; metadata: unknown }) {
   const providerId = (task.metadata as { ticketProviderId?: string } | null)?.ticketProviderId;
   if (!providerId || !task.ticketSource) return null;
@@ -147,18 +148,33 @@ export async function taskTicketProvider(task: { ticketSource: string | null; me
   };
 }
 
-export async function fetchTaskTicketImages(task: {
-  prompt: string;
-  ticketSource: string | null;
-  metadata: unknown;
-}): Promise<TicketImage[]> {
+/**
+ * The files a ticket-created task's prompt and this run's own prompt (the
+ * ticket replies it handles) link to, downloaded with the credentials of the
+ * provider the task came from; [] when it came from none. A failure is an
+ * entry that says why, never a file quietly left out.
+ */
+export async function fetchTaskTicketAttachments(
+  task: { prompt: string; ticketSource: string | null; metadata: unknown },
+  runPrompt = "",
+): Promise<TicketAttachment[]> {
   try {
     const ticket = await taskTicketProvider(task);
-    if (!ticket?.provider.fetchTicketImages) return [];
-    return await ticket.provider.fetchTicketImages(task.prompt, ticket.config);
+    if (!ticket?.provider.fetchTicketAttachments) return [];
+    return await ticket.provider.fetchTicketAttachments(
+      `${task.prompt}\n\n${runPrompt}`,
+      ticket.config,
+    );
   } catch (err) {
-    logger.warn({ err }, "Failed to fetch ticket images");
-    return [];
+    logger.warn({ err }, "Failed to fetch the ticket's attachments");
+    return [
+      {
+        sourceUrl: "",
+        label: "the ticket's attachments",
+        name: "",
+        error: `couldn't be read: ${(err as Error).message}`,
+      },
+    ];
   }
 }
 
@@ -177,6 +193,7 @@ const SECRET_PATTERNS = [
 interface TicketQuestion {
   ticketQuestionAt?: string;
   ticketQuestionRounds?: number;
+  ticketAttachmentsMissing?: MissingAttachment[];
 }
 
 export function redactSecrets(text: string): string {
@@ -245,10 +262,13 @@ export async function askOnTicket(taskId: string, report: string): Promise<void>
       [
         `${OPTIO_COMMENT} stopped without opening a pull request (task \`${task.id}\`).`,
         clip(redactSecrets(report), TEXT_LIMITS.ticketReport),
+        redactSecrets(missingAttachmentsNote(metadata.ticketAttachmentsMissing)),
         waitsForAnswer
           ? "_Reply on this ticket to answer. Optio reads replies within a minute and continues._"
           : "_Optio has asked enough times on this ticket and will not continue on its own._",
-      ].join("\n\n"),
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
     );
     if (!waitsForAnswer) return;
     await mergeMetadata(task.id, { ticketQuestionAt: askedAt, ticketQuestionRounds: rounds });
@@ -265,9 +285,8 @@ export async function announcePrOnTicket(
   try {
     const task = await taskService.getTask(taskId);
     if (!task?.ticketExternalId) return;
-    const metadata = (task.metadata ?? {}) as Record<string, unknown> & {
-      ticketPrAlertUrl?: string;
-    };
+    const metadata = (task.metadata ?? {}) as Record<string, unknown> &
+      TicketQuestion & { ticketPrAlertUrl?: string };
     if (metadata.ticketPrAlertUrl === prUrl) return;
     const ticket = await taskTicketProvider(task);
     if (!ticket) return;
@@ -278,6 +297,7 @@ export async function announcePrOnTicket(
       [
         `${OPTIO_COMMENT} opened a pull request: ${prUrl} (task \`${task.id}\`).`,
         clip(redactSecrets(report), TEXT_LIMITS.prAlert),
+        redactSecrets(missingAttachmentsNote(metadata.ticketAttachmentsMissing)),
         "_It merges only after a human approves it on GitHub. Reply in this thread to ask for a change._",
       ]
         .filter(Boolean)

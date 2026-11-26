@@ -1,6 +1,7 @@
 import { isStatefulSetEnabled } from "./k8s-workload-service.js";
 import { parseJsonEnv } from "./agent-node-placement.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,6 +160,7 @@ import {
   deleteNetworkPolicy,
   killOrphanedAgentInPod,
   startTaskInRepoPod,
+  stageTaskInputs,
   type RepoPod,
 } from "./repo-pool-service.js";
 import { repoPodEnv, buildTaskStartScript } from "./repo-pool-service.js";
@@ -1188,84 +1190,124 @@ describe("startTaskInRepoPod", () => {
     }
   });
 
-  it("stages ticket images over stdin before the start script runs", async () => {
+  const sha = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+  const execSession = (out: string) => ({
+    stdin: { end: vi.fn() },
+    stdout: (async function* () {
+      yield Buffer.from(out);
+    })(),
+    close: vi.fn(),
+  });
+
+  it("stages each ticket file over stdin and checks its sha256 in the pod", async () => {
     mockRuntimeExec.mockReset();
-    mockRuntimeStartRun.mockReset();
-    const execSession = (out: string) => ({
-      stdin: { end: vi.fn() },
-      stdout: (async function* () {
-        yield Buffer.from(out);
-      })(),
-      close: vi.fn(),
-    });
-    const first = execSession("staged\n");
-    const second = execSession("staged\n");
+    const riv = Buffer.from("RIVE\x00\xff");
+    const md = Buffer.from("# Haptics\n");
+    const first = execSession(`${sha(riv)}  /workspace/.task-inputs/task-3/cashout-new.riv\n`);
+    const second = execSession(`${sha(md)}  /workspace/.task-inputs/task-3/README.md\n`);
     mockRuntimeExec.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
-    mockRuntimeStartRun.mockResolvedValueOnce({ pid: 7, output: "" });
     const pod = repoPod({ id: "pod-3", podName: "optio-repo-org-repo-0", state: "ready" });
-    const png = Buffer.from([1, 2, 3]);
-    const jpg = Buffer.from([4, 5]);
 
-    await startTaskInRepoPod(
-      pod,
-      "task-3",
-      ["agent"],
-      {},
-      {
-        initialStdin: "",
-        ticketImages: [
-          { name: "1.png", data: png },
-          { name: "2.jpg", data: jpg },
-        ],
-      },
-    );
+    const failures = await stageTaskInputs(pod, "task-3", [
+      { name: "cashout-new.riv", data: riv, sha256: sha(riv) },
+      { name: "README.md", data: md, sha256: sha(md) },
+    ]);
 
+    expect(failures).toEqual([]);
     expect(mockRuntimeExec.mock.calls.map((c) => c[1])).toEqual([
       [
         "bash",
         "-c",
-        "rm -rf '/workspace/.task-inputs/task-3' && mkdir -p '/workspace/.task-inputs/task-3' && cat > '/workspace/.task-inputs/task-3/1.png' && echo staged",
+        "rm -rf '/workspace/.task-inputs/task-3' && mkdir -p '/workspace/.task-inputs/task-3' && cat > '/workspace/.task-inputs/task-3/cashout-new.riv' && sha256sum '/workspace/.task-inputs/task-3/cashout-new.riv'",
       ],
       [
         "bash",
         "-c",
-        "mkdir -p '/workspace/.task-inputs/task-3' && cat > '/workspace/.task-inputs/task-3/2.jpg' && echo staged",
+        "mkdir -p '/workspace/.task-inputs/task-3' && cat > '/workspace/.task-inputs/task-3/README.md' && sha256sum '/workspace/.task-inputs/task-3/README.md'",
       ],
     ]);
-    expect(first.stdin.end).toHaveBeenCalledWith(png);
-    expect(second.stdin.end).toHaveBeenCalledWith(jpg);
-    expect(mockRuntimeExec.mock.invocationCallOrder[1]).toBeLessThan(
-      mockRuntimeStartRun.mock.invocationCallOrder[0],
-    );
+    expect(first.stdin.end).toHaveBeenCalledWith(riv);
+    expect(second.stdin.end).toHaveBeenCalledWith(md);
   });
 
-  it("does not start the agent when an image cannot be staged", async () => {
+  it("names each file the workspace refused or got wrong, and stages the rest", async () => {
     mockRuntimeExec.mockReset();
-    mockRuntimeStartRun.mockReset();
-    mockRuntimeExec.mockResolvedValueOnce({
-      stdin: { end: vi.fn() },
-      stdout: (async function* () {
-        yield Buffer.from("cat: No space left on device\n");
-      })(),
-      close: vi.fn(),
-    });
-    vi.mocked(podPool.releaseSlot).mockResolvedValueOnce(null);
+    const ok = Buffer.from("ok");
+    mockRuntimeExec
+      .mockResolvedValueOnce(execSession("cat: write error: No space left on device\n"))
+      .mockResolvedValueOnce(execSession(`${sha(Buffer.from("other"))}  /x\n`))
+      .mockRejectedValueOnce(new Error("pod is gone"))
+      .mockResolvedValueOnce(execSession(`${sha(ok)}  /workspace/.task-inputs/task-4/d.kt\n`));
     const pod = repoPod({ id: "pod-4", podName: "optio-repo-org-repo-0", state: "ready" });
+    const file = (name: string, data = Buffer.from(name)) => ({ name, data, sha256: sha(data) });
 
-    await expect(
-      startTaskInRepoPod(
-        pod,
-        "task-4",
-        ["agent"],
-        {},
-        {
-          initialStdin: "",
-          ticketImages: [{ name: "1.png", data: Buffer.from([1]) }],
-        },
-      ),
-    ).rejects.toThrow("Could not stage 1.png for task task-4");
-    expect(mockRuntimeStartRun).not.toHaveBeenCalled();
-    expect(podPool.releaseSlot).toHaveBeenCalledWith("pod-4");
+    const failures = await stageTaskInputs(pod, "task-4", [
+      file("a.riv"),
+      file("b.md"),
+      file("c.swift"),
+      file("d.kt", ok),
+    ]);
+
+    expect(failures).toEqual([
+      {
+        name: "a.riv",
+        reason: "the workspace refused it: cat: write error: No space left on device",
+      },
+      { name: "b.md", reason: "the copy in the workspace doesn't match the download" },
+      { name: "c.swift", reason: "the workspace refused it: pod is gone" },
+    ]);
+    expect(mockRuntimeExec).toHaveBeenCalledTimes(4);
+  });
+
+  it("puts the bytes in the worktree byte for byte, through the real shell commands", async () => {
+    mockRuntimeExec.mockReset();
+    const { spawn, execFileSync } =
+      await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    const root = mkdtempSync(join(tmpdir(), "stage-"));
+    const inRoot = (cmd: string) => cmd.replaceAll("/workspace", root);
+    mockRuntimeExec.mockImplementation(async (_handle: unknown, cmd: string[]) => {
+      const child = spawn("bash", ["-c", inRoot(cmd[2])]);
+      return {
+        stdin: { end: (data: Buffer) => child.stdin.end(data) },
+        stdout: (async function* () {
+          for await (const chunk of child.stdout) yield chunk;
+          for await (const chunk of child.stderr) yield chunk;
+        })(),
+        close: () => {},
+      };
+    });
+    const files = [
+      Buffer.concat([Buffer.from("RIVE"), Buffer.from(Array.from({ length: 256 }, (_, i) => i))]),
+      Buffer.from("# Haptics\r\n\nTap, then buzz.\n"),
+      Buffer.from("import UIKit\n"),
+    ].map((data, i) => ({ name: ["cashout-new.riv", "README.md", "Haptics.swift"][i], data }));
+    const taskId = "0f2e1c1a-1111-4222-8333-444444444444";
+    try {
+      const failures = await stageTaskInputs(
+        repoPod({ podName: "p" }),
+        taskId,
+        files.map((f) => ({ ...f, sha256: sha(f.data) })),
+      );
+      expect(failures).toEqual([]);
+
+      const script = buildTaskStartScript(taskId, {}, ["agent"], { runToken: "tok" });
+      const move = script.slice(
+        script.indexOf("if [ -d '/workspace/.task-inputs"),
+        script.indexOf("fi", script.indexOf("if [ -d '/workspace/.task-inputs")) + 2,
+      );
+      const worktree = join(root, "tasks", taskId);
+      execFileSync("mkdir", ["-p", worktree]);
+      execFileSync("bash", ["-c", inRoot(move)], { cwd: worktree });
+
+      const staged = join(worktree, ".optio", "ticket-attachments");
+      expect(readdirSync(staged).sort()).toEqual(files.map((f) => f.name).sort());
+      for (const f of files) {
+        expect(sha(readFileSync(join(staged, f.name)))).toBe(sha(f.data));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      mockRuntimeExec.mockReset();
+    }
   });
 
   it("gives the slot back when the start fails", async () => {
@@ -1304,11 +1346,11 @@ describe("the task start script (the run protocol)", () => {
     );
   });
 
-  it("moves staged ticket images into the worktree's git-excluded .optio/", () => {
+  it("moves staged ticket attachments into the worktree's git-excluded .optio/", () => {
     const script = buildTaskStartScript(taskId, env, agent, { runToken: "tok" });
     const staged = `'/workspace/.task-inputs/${taskId}'`;
     expect(script).toContain(
-      `if [ -d ${staged} ]; then\n  rm -rf .optio/ticket-images && mkdir -p .optio && mv ${staged} .optio/ticket-images\nfi`,
+      `if [ -d ${staged} ]; then\n  rm -rf .optio/ticket-attachments && mkdir -p .optio && mv ${staged} .optio/ticket-attachments\nfi`,
     );
     expect(script.indexOf(`mv ${staged}`)).toBeGreaterThan(
       script.indexOf(`cd /workspace/tasks/${taskId}\n`),

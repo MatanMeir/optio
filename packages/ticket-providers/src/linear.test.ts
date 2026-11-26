@@ -1,4 +1,5 @@
-import { describe, it, expect, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { LinearTicketProvider } from "./linear.js";
 import type { LinearProviderConfig } from "./linear.js";
 
@@ -145,48 +146,190 @@ describe("LinearTicketProvider pagination", () => {
   });
 });
 
-describe("LinearTicketProvider.fetchTicketImages", () => {
-  const upload = (id: string) => `https://uploads.linear.app/org/${id}/file`;
-  const response = (type: string, bytes: number, status = 200) =>
-    new Response(new Uint8Array(bytes), { status, headers: { "content-type": type } });
-
-  it("downloads each Linear upload with the API key and names them in order", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(response("image/png", 3))
-      .mockResolvedValueOnce(response("image/jpeg; charset=binary", 2))
-      .mockResolvedValueOnce(response("image/svg+xml", 4));
+describe("LinearTicketProvider.fetchTicketAttachments", () => {
+  const upload = (id: string) => `https://uploads.linear.app/org/${id}/${id}-file`;
+  const sha = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
+  const MB = 1024 * 1024;
+  const rive = Buffer.concat([Buffer.from("RIVE"), Buffer.from([0, 7, 255, 0, 13, 10, 1])]);
+  const file = (
+    data: Uint8Array,
+    type: string,
+    name?: string,
+    { status = 200, length = true }: { status?: number; length?: boolean } = {},
+  ) =>
+    new Response(new Uint8Array(data), {
+      status,
+      headers: {
+        "content-type": type,
+        ...(length ? { "content-length": String(data.length) } : {}),
+        ...(name ? { "content-disposition": `attachment; filename="${name}"` } : {}),
+      },
+    });
+  const streamed = (chunks: number, size: number) =>
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          if (chunks-- > 0) controller.enqueue(new Uint8Array(size));
+          else controller.close();
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/octet-stream" } },
+    );
+  const fetchWith = (...responses: (Response | Error)[]) => {
+    const fetchMock = vi.fn();
+    for (const r of responses) {
+      if (r instanceof Error) fetchMock.mockRejectedValueOnce(r);
+      else fetchMock.mockResolvedValueOnce(r);
+    }
     vi.stubGlobal("fetch", fetchMock);
-    const body = `![a](${upload("a")})\n<img src="${upload("b")}">\n![c](${upload("c")}) again ${upload("a")}`;
+    return fetchMock;
+  };
+  const fetchAll = (text: string) =>
+    new LinearTicketProvider().fetchTicketAttachments(text, baseConfig());
 
-    const images = await new LinearTicketProvider().fetchTicketImages(body, baseConfig());
+  afterEach(() => vi.unstubAllGlobals());
 
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock.mock.calls[0][0]).toBe(upload("a"));
-    expect(fetchMock.mock.calls[0][1].headers).toEqual({ Authorization: "test-key" });
-    expect(images.map((i) => [i.name, i.sourceUrl, i.data.length])).toEqual([
-      ["1.png", upload("a"), 3],
-      ["2.jpg", upload("b"), 2],
-      ["3.svg", upload("c"), 4],
-    ]);
-    vi.unstubAllGlobals();
+  it("downloads a .riv served as octet-stream from an extensionless URL, byte for byte, named after the file", async () => {
+    const fetchMock = fetchWith(file(rive, "application/octet-stream", "cashout (new).riv"));
+
+    const [riv] = await fetchAll(`**Rive file**\n\n[cashout (new).riv](${upload("riv")})`);
+
+    expect(riv).toMatchObject({
+      sourceUrl: upload("riv"),
+      label: "cashout (new).riv",
+      name: "cashout-new.riv",
+      contentType: "application/octet-stream",
+      sha256: sha(rive),
+    });
+    expect(riv.data!.equals(rive)).toBe(true);
+    expect(String(fetchMock.mock.calls[0][0])).toBe(upload("riv"));
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      headers: { Authorization: "test-key" },
+      redirect: "manual",
+    });
   });
 
-  it("leaves out failed, non-image, oversized and other-host links", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(response("image/png", 1, 403))
-      .mockResolvedValueOnce(response("text/html", 1))
-      .mockResolvedValueOnce(response("image/png", 5 * 1024 * 1024 + 1))
-      .mockRejectedValueOnce(new Error("timeout"));
-    vi.stubGlobal("fetch", fetchMock);
-    const body = ["a", "b", "c", "d"].map(upload).join(" ") + " https://example.com/x.png";
+  it("downloads Markdown, Kotlin and Swift files, including one streamed without Content-Length", async () => {
+    const md = Buffer.from("# Haptics\n\nTap on start, buzz on finish.\n");
+    const kt = Buffer.from("import android.os.VibrationEffect\n");
+    const swift = Buffer.from("import UIKit\nfinal class CashoutHapticsController {}\n");
+    fetchWith(
+      file(md, "text/markdown", "README (haptics).md", { length: false }),
+      file(kt, "application/octet-stream", "CashoutHaptics.kt"),
+      file(swift, "application/octet-stream"),
+    );
 
-    const images = await new LinearTicketProvider().fetchTicketImages(body, baseConfig());
+    const files = await fetchAll(
+      [
+        `[README (haptics).md](${upload("md")})`,
+        `[CashoutHaptics.kt](${upload("kt")})`,
+        `[CashoutHapticsController.swift](${upload("swift")})`,
+      ].join("\n"),
+    );
 
-    expect(images).toEqual([]);
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    vi.unstubAllGlobals();
+    expect(files.map((f) => [f.name, f.label, f.sha256, f.error])).toEqual([
+      ["README-haptics.md", "README (haptics).md", sha(md), undefined],
+      ["CashoutHaptics.kt", "CashoutHaptics.kt", sha(kt), undefined],
+      ["CashoutHapticsController.swift", "CashoutHapticsController.swift", sha(swift), undefined],
+    ]);
+  });
+
+  it("still downloads images, from Markdown or HTML, once per URL", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    const fetchMock = fetchWith(
+      file(png, "image/png", "image.png"),
+      file(Buffer.from([1, 2]), "image/jpeg; charset=binary"),
+    );
+
+    const files = await fetchAll(
+      `![image.png](${upload("a")})\n<img src="${upload("b")}">\nagain ${upload("a")}`,
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(files.map((f) => [f.name, f.contentType, f.data?.length])).toEqual([
+      ["image.png", "image/png", 4],
+      ["attachment.jpg", "image/jpeg", 2],
+    ]);
+  });
+
+  it("finds files in comments and replies as well as the description", async () => {
+    fetchWith(file(rive, "application/octet-stream"));
+    const [v2] = await fetchAll(
+      `Description\n\n## Comments\n\n**Frida** (2026-11-25):\nNew version: [v2.riv](${upload("c")})`,
+    );
+    expect(v2).toMatchObject({ name: "v2.riv", label: "v2.riv", sha256: sha(rive) });
+  });
+
+  it("keeps duplicate file names apart", async () => {
+    fetchWith(
+      file(Buffer.from("a"), "image/png", "image.png"),
+      file(Buffer.from("b"), "image/png", "image.png"),
+      file(Buffer.from("c"), "image/png", "IMAGE.png"),
+    );
+    const files = await fetchAll(
+      ["1", "2", "3"].map((id) => `![image.png](${upload(id)})`).join("\n"),
+    );
+    expect(files.map((f) => f.name)).toEqual(["image.png", "image-2.png", "IMAGE-3.png"]);
+  });
+
+  it("reports a refused download instead of leaving it out", async () => {
+    fetchWith(file(Buffer.from("no"), "text/plain", undefined, { status: 401 }));
+    const [riv] = await fetchAll(`[cashout.riv](${upload("x")})`);
+    expect(riv).toMatchObject({ label: "cashout.riv", error: "the server answered HTTP 401" });
+    expect(riv.data).toBeUndefined();
+  });
+
+  it("reports a download that timed out", async () => {
+    fetchWith(Object.assign(new Error("aborted due to timeout"), { name: "TimeoutError" }));
+    const [riv] = await fetchAll(`[cashout.riv](${upload("x")})`);
+    expect(riv.error).toBe("timed out after 30s");
+  });
+
+  it("stops an oversized file on the bytes it streams, whatever Content-Length says", async () => {
+    fetchWith(streamed(26, MB), file(new Uint8Array(1), "image/png", "x.png"));
+    const files = await fetchAll(`[big.riv](${upload("big")}) ![x.png](${upload("small")})`);
+    expect(files.map((f) => [f.label, f.error])).toEqual([
+      ["big.riv", `larger than ${25 * MB} bytes`],
+      ["x.png", undefined],
+    ]);
+  });
+
+  it("caps the bytes and the number of files per run, naming each file it leaves out", async () => {
+    const fetchMock = fetchWith(streamed(25, MB), streamed(25, MB));
+    const files = await fetchAll(
+      Array.from({ length: 21 }, (_, i) => `[f${i}.bin](${upload(`f${i}`)})`).join("\n"),
+    );
+    expect(files).toHaveLength(21);
+    expect(files.slice(0, 2).map((f) => f.data?.length)).toEqual([25 * MB, 25 * MB]);
+    expect(files[2].error).toBe(`over the limit of ${50 * MB} bytes of attachments per run`);
+    expect(files[20].error).toBe("over the limit of 20 attachments per run");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("follows a redirect within uploads.linear.app, and never takes the key anywhere else", async () => {
+    const fetchMock = fetchWith(
+      new Response(null, { status: 302, headers: { location: "/org/moved/file" } }),
+      file(rive, "application/octet-stream", "a.riv"),
+      new Response(null, {
+        status: 302,
+        headers: { location: "https://storage.example.com/x?sig=1" },
+      }),
+    );
+
+    const files = await fetchAll(`[a.riv](${upload("a")}) [b.riv](${upload("b")})`);
+
+    expect(String(fetchMock.mock.calls[1][0])).toBe("https://uploads.linear.app/org/moved/file");
+    expect(files[0].sha256).toBe(sha(rive));
+    expect(files[1].error).toBe(
+      "redirected to storage.example.com, which Optio doesn't download from",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("needs no API key for a text without uploads", async () => {
+    await expect(
+      new LinearTicketProvider().fetchTicketAttachments("https://example.com/x.png", {}),
+    ).resolves.toEqual([]);
   });
 });
 

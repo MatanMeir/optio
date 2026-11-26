@@ -7,7 +7,8 @@ import {
   type TicketComment,
   type TicketProviderConfig,
 } from "@optio/shared";
-import type { TicketImage, TicketProvider, TicketThread } from "./types.js";
+import type { TicketAttachment, TicketProvider, TicketThread } from "./types.js";
+import { downloadAttachment, safeFileName, sha256, uniqueFileName } from "./attachments.js";
 
 const MAX_COMMENT_PAGES = 20;
 const THREAD_QUERY = `query OptioTicketThread($id: String!, $after: String) {
@@ -41,16 +42,13 @@ interface ThreadPage {
   };
 }
 
+const UPLOAD_HOST = "uploads.linear.app";
 const LINEAR_UPLOAD_URL = /https:\/\/uploads\.linear\.app\/[^\s)"'<>\]]+/g;
-const MAX_TICKET_IMAGES = 10;
-const MAX_TICKET_IMAGE_BYTES = 5 * 1024 * 1024;
-const IMAGE_EXTENSIONS: Record<string, string> = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/svg+xml": "svg",
-};
+const LABELED_UPLOAD = /\[([^\]\n]*)\]\((https:\/\/uploads\.linear\.app\/[^\s)"'<>\]]+)\)/g;
+const MAX_ATTACHMENTS = 20;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const ATTACHMENT_TIMEOUT_MS = 30_000;
 
 export interface LinearProviderConfig extends TicketProviderConfig {
   apiKey: string;
@@ -211,29 +209,64 @@ export class LinearTicketProvider implements TicketProvider {
     }
   }
 
-  async fetchTicketImages(body: string, config: TicketProviderConfig): Promise<TicketImage[]> {
+  /**
+   * Every Linear upload `text` links to (images, Rive files, source and text
+   * files alike), downloaded with the API key, which stays here. Upload URLs
+   * have no extension: a file is named after the server's file name, else the
+   * Markdown link's text, with an extension from its content type when the
+   * name has none.
+   */
+  async fetchTicketAttachments(
+    text: string,
+    config: TicketProviderConfig,
+  ): Promise<TicketAttachment[]> {
+    const urls = [...new Set(text.match(LINEAR_UPLOAD_URL) ?? [])];
+    if (urls.length === 0) return [];
     const { apiKey } = asLinearConfig(config);
-    const urls = [...new Set(body.match(LINEAR_UPLOAD_URL) ?? [])].slice(0, MAX_TICKET_IMAGES);
-    const images: TicketImage[] = [];
-    for (const url of urls) {
-      try {
-        const res = await fetch(url, {
-          headers: { Authorization: apiKey },
-          signal: AbortSignal.timeout(15_000),
-        });
-        const type = res.headers.get("content-type")?.split(";")[0].trim() ?? "";
-        const ext = IMAGE_EXTENSIONS[type];
-        if (!res.ok || !ext || Number(res.headers.get("content-length")) > MAX_TICKET_IMAGE_BYTES) {
-          continue;
-        }
-        const data = Buffer.from(await res.arrayBuffer());
-        if (data.length > MAX_TICKET_IMAGE_BYTES) continue;
-        images.push({ name: `${images.length + 1}.${ext}`, sourceUrl: url, data });
-      } catch {
+    const labels = new Map<string, string>();
+    for (const [, label, url] of text.matchAll(LABELED_UPLOAD)) {
+      if (label.trim() && !labels.has(url)) labels.set(url, label.trim());
+    }
+    const taken = new Set<string>();
+    let budget = MAX_TOTAL_ATTACHMENT_BYTES;
+    const attachments: TicketAttachment[] = [];
+    for (const [i, url] of urls.entries()) {
+      const label = labels.get(url) ?? "";
+      const failed = (error: string) =>
+        attachments.push({ sourceUrl: url, label, name: safeFileName(label), error });
+      if (i >= MAX_ATTACHMENTS) {
+        failed(`over the limit of ${MAX_ATTACHMENTS} attachments per run`);
         continue;
       }
+      if (budget <= 0) {
+        failed(`over the limit of ${MAX_TOTAL_ATTACHMENT_BYTES} bytes of attachments per run`);
+        continue;
+      }
+      try {
+        const file = await downloadAttachment(
+          url,
+          { Authorization: apiKey },
+          {
+            host: UPLOAD_HOST,
+            maxBytes: Math.min(MAX_ATTACHMENT_BYTES, budget),
+            timeoutMs: ATTACHMENT_TIMEOUT_MS,
+            maxRedirects: 3,
+          },
+        );
+        budget -= file.data.length;
+        attachments.push({
+          sourceUrl: url,
+          label: label || file.fileName || "",
+          name: uniqueFileName(safeFileName(file.fileName || label, file.contentType), taken),
+          contentType: file.contentType,
+          data: file.data,
+          sha256: sha256(file.data),
+        });
+      } catch (err) {
+        failed((err as Error).message);
+      }
     }
-    return images;
+    return attachments;
   }
 
   async addComment(

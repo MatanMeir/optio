@@ -717,6 +717,81 @@ describe("repo-cleanup-worker", () => {
       expect(mockUpdateWorktree).not.toHaveBeenCalled();
     });
 
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    it.each([
+      {
+        name: "removes a completed task's preserved worktree after the grace period",
+        state: "completed",
+        worktreeState: "preserved",
+        ageMs: 10 * 60_000,
+        removed: true,
+      },
+      {
+        name: "removes a completed task's active worktree after the grace period",
+        state: "completed",
+        worktreeState: "active",
+        ageMs: 10 * 60_000,
+        removed: true,
+      },
+      {
+        name: "keeps a failed task's preserved worktree within the retention window",
+        state: "failed",
+        worktreeState: "preserved",
+        ageMs: DAY_MS,
+        removed: false,
+      },
+      {
+        name: "removes a failed task's preserved worktree after the retention window",
+        state: "failed",
+        worktreeState: "preserved",
+        ageMs: 4 * DAY_MS,
+        removed: true,
+      },
+      {
+        name: "removes a cancelled task's preserved worktree after the retention window",
+        state: "cancelled",
+        worktreeState: "preserved",
+        ageMs: 4 * DAY_MS,
+        removed: true,
+      },
+      {
+        name: "keeps a pr_opened task's preserved worktree however old",
+        state: "pr_opened",
+        worktreeState: "preserved",
+        ageMs: 10 * DAY_MS,
+        removed: false,
+      },
+    ])("$name", async ({ state, worktreeState, ageMs, removed }) => {
+      mockListRepoPods.mockResolvedValue([makePod({ state: "ready" })]);
+      selectResults = [
+        [
+          {
+            state,
+            updatedAt: new Date(Date.now() - ageMs).toISOString(),
+            worktreeState,
+            retryCount: 3,
+            maxRetries: 3,
+          },
+        ],
+        [], // soft stall detection: running tasks
+        [], // stale tasks
+      ];
+      mockRtStatus.mockResolvedValue({ state: "running" });
+      mockRtExec
+        .mockResolvedValueOnce(makeExecSession("task-1\n"))
+        .mockResolvedValueOnce(makeExecSession(""));
+
+      await processorFn();
+
+      if (removed) {
+        expect(mockRtExec).toHaveBeenCalledTimes(2);
+        expect(mockUpdateWorktree).toHaveBeenCalledWith("task-1", "removed");
+      } else {
+        expect(mockRtExec).toHaveBeenCalledTimes(1);
+        expect(mockUpdateWorktree).not.toHaveBeenCalled();
+      }
+    });
+
     it("preserves worktrees for pr_opened tasks", async () => {
       const pod = makePod({ state: "ready" });
       mockListRepoPods.mockResolvedValue([pod]);

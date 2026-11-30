@@ -41,6 +41,14 @@ const bullmqOpts = getBullMQOptions();
 
 export const repoCleanupQueue = new Queue("repo-cleanup", { ...bullmqOpts });
 
+const PRESERVED_WORKTREE_MS = parseIntEnv("OPTIO_PRESERVED_WORKTREE_MS", 3 * 24 * 60 * 60 * 1000);
+
+function markedWorktreeStillNeeded(state: string, age: number): boolean {
+  if (state === "completed") return false;
+  if (state === "failed" || state === "cancelled") return age <= PRESERVED_WORKTREE_MS;
+  return true;
+}
+
 async function recordHealthEvent(
   repoPodId: string,
   repoUrl: string,
@@ -256,7 +264,9 @@ export async function sweepPods(): Promise<void> {
       if (worktreeIds.length === 0) continue;
 
       // State-aware worktree cleanup:
-      // - "active" / "preserved" worktrees: leave alone
+      // - "active" / "preserved" worktrees: leave alone while the task can resume; a
+      //   completed task's go after the grace period, a failed or cancelled one's
+      //   after OPTIO_PRESERVED_WORKTREE_MS (the mark outlives a merged or closed PR)
       // - "dirty" worktrees for failed tasks WITH retries remaining: leave for same-pod retry
       // - "dirty" worktrees for failed tasks WITHOUT retries: remove after grace period
       // - completed/cancelled tasks: remove after grace period
@@ -318,8 +328,15 @@ export async function sweepPods(): Promise<void> {
           continue;
         }
 
+        const age = task.updatedAt ? Date.now() - new Date(task.updatedAt).getTime() : 0;
+
         // Preserve worktrees for active tasks and tasks awaiting resume
-        if (task.worktreeState === "active" || task.worktreeState === "preserved") continue;
+        if (
+          (task.worktreeState === "active" || task.worktreeState === "preserved") &&
+          markedWorktreeStillNeeded(task.state, age)
+        ) {
+          continue;
+        }
         if (["running", "provisioning", "pr_opened", "needs_attention"].includes(task.state)) {
           continue;
         }
@@ -334,7 +351,6 @@ export async function sweepPods(): Promise<void> {
         }
 
         // Terminal state or failed with no retries — clean up after grace period
-        const age = task.updatedAt ? Date.now() - new Date(task.updatedAt).getTime() : 0;
         if (age > WORKTREE_GRACE_MS) {
           try {
             const cleanSession = await rt.exec(

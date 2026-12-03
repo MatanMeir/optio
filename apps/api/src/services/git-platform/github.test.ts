@@ -115,6 +115,7 @@ describe("GitHubPlatform", () => {
         labels: [{ name: "bug" }],
         created_at: "2024-01-01",
         updated_at: "2024-01-02",
+        auto_merge: { merge_method: "squash" },
       });
 
       const pr = await platform.getPullRequest(ri, 42);
@@ -133,6 +134,7 @@ describe("GitHubPlatform", () => {
       expect(pr.headSha).toBe("abc123");
       expect(pr.merged).toBe(false);
       expect(pr.labels).toEqual(["bug"]);
+      expect(pr.autoMerge).toBe(true);
     });
   });
 
@@ -238,6 +240,64 @@ describe("GitHubPlatform", () => {
       expect(payload.comments).toHaveLength(1);
       expect(payload.comments[0].path).toBe("src/index.ts");
       expect(result.url).toContain("pullrequestreview");
+    });
+
+    it("pins an approval to the reviewed commit", async () => {
+      mockJsonResponse({ html_url: "u" });
+
+      await platform.submitReview(ri, 42, { event: "APPROVE", body: "ok", commitId: "head-1" });
+
+      expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({
+        event: "APPROVE",
+        body: "ok",
+        commit_id: "head-1",
+      });
+    });
+  });
+
+  describe("listPullRequestFiles", () => {
+    it("maps each file's path, its path before a rename, and its changed lines", async () => {
+      mockJsonResponse([
+        { filename: "src/a.tsx", changes: 12 },
+        { filename: "src/b.tsx", previous_filename: "src/api/b.tsx", changes: 0 },
+      ]);
+
+      const files = await platform.listPullRequestFiles(ri, 42);
+
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        "https://api.github.com/repos/acme/widgets/pulls/42/files?per_page=100",
+      );
+      expect(files).toEqual([
+        { path: "src/a.tsx", changes: 12 },
+        { path: "src/b.tsx", previousPath: "src/api/b.tsx", changes: 0 },
+      ]);
+    });
+  });
+
+  describe("enableAutoMerge", () => {
+    it("turns on auto-merge for the PR, pinned to the given head", async () => {
+      mockJsonResponse({ number: 42, node_id: "PR_node" });
+      mockJsonResponse({ data: { enablePullRequestAutoMerge: { clientMutationId: null } } });
+
+      await platform.enableAutoMerge(ri, 42, "squash", "head-1");
+
+      const [url, init] = mockFetch.mock.calls[1];
+      expect(url).toBe("https://api.github.com/graphql");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body).variables).toEqual({
+        id: "PR_node",
+        method: "SQUASH",
+        head: "head-1",
+      });
+    });
+
+    it("throws when GitHub refuses, which it reports with a 200", async () => {
+      mockJsonResponse({ number: 42, node_id: "PR_node" });
+      mockJsonResponse({ errors: [{ message: "Pull request is in clean status" }] });
+
+      await expect(platform.enableAutoMerge(ri, 42, "squash", "head-1")).rejects.toThrow(
+        /clean status/,
+      );
     });
   });
 

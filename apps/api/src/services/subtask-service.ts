@@ -14,6 +14,7 @@ export interface SubtaskInput {
   blocksParent?: boolean;
   agentType?: string;
   priority?: number;
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -47,6 +48,7 @@ export async function createSubtask(input: SubtaskInput) {
     repoBranch: parent.repoBranch,
     autoResume: parent.autoResume,
     autoMerge: parent.autoMerge,
+    metadata: input.metadata,
   });
 
   // Set subtask fields
@@ -177,59 +179,11 @@ export async function onSubtaskComplete(subtaskId: string) {
   const parent = await taskService.getTask(subtask.parentTaskId);
   if (!parent) return;
 
-  // All blocking subtasks are done — check if parent should auto-advance
-  if (parent.state === "pr_opened") {
-    const { followUpReview, requestsChanges } = await import("./review-follow-up.js");
-    if (subtask.taskType === "review") {
-      await followUpReview(subtask.id).catch((err) =>
-        logger.warn({ err, taskId: parent.id }, "Failed to follow up the review"),
-      );
-    }
-    // Check if review approved
-    const reviewSubtasks = await db
-      .select()
-      .from(tasks)
-      .where(and(eq(tasks.parentTaskId, parent.id), eq(tasks.taskType, "review")));
-
-    const anyApproved = reviewSubtasks.some((r) => r.state === "completed" && !requestsChanges(r));
-
-    if (anyApproved && parent.prUrl) {
-      logger.info({ taskId: parent.id }, "All blocking subtasks complete, review approved");
-
-      // Auto-merge if enabled on the repo
-      const { getRepoByUrl } = await import("./repo-service.js");
-      const repoConfig = await getRepoByUrl(parent.repoUrl, parent.workspaceId);
-
-      if (repoConfig?.autoMerge) {
-        try {
-          const { parsePrUrl } = await import("@optio/shared");
-          const { getGitPlatformForRepo } = await import("./git-token-service.js");
-
-          const parsed = parsePrUrl(parent.prUrl);
-          if (parsed) {
-            const { platform, ri } = await getGitPlatformForRepo(parent.repoUrl, {
-              workspaceId: parent.workspaceId,
-              userId: parent.ownerUserId ?? undefined,
-              server: !parent.ownerUserId,
-            });
-            await platform.mergePullRequest(ri, parsed.prNumber, "squash");
-
-            await taskService.transitionTask(
-              parent.id,
-              TaskState.COMPLETED,
-              "auto_merged",
-              `PR #${parsed.prNumber} merged automatically after review approval`,
-            );
-            logger.info(
-              { taskId: parent.id, prNumber: parsed.prNumber },
-              "PR auto-merged after review approval",
-            );
-          }
-        } catch (err) {
-          logger.warn({ err, taskId: parent.id }, "Failed to auto-merge");
-        }
-      }
-    }
+  if (parent.state === "pr_opened" && subtask.taskType === "review") {
+    const { followUpReview } = await import("./review-follow-up.js");
+    await followUpReview(subtask.id).catch((err) =>
+      logger.warn({ err, taskId: parent.id }, "Failed to follow up the review"),
+    );
   }
 
   // If the completed subtask is a step, check if all steps are done to advance parent

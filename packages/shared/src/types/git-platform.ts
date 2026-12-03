@@ -30,6 +30,15 @@ export interface PullRequest {
   labels: string[];
   createdAt: string;
   updatedAt: string;
+  /** GitHub auto-merge is turned on for the PR. */
+  autoMerge?: boolean;
+}
+
+export interface PullRequestFile {
+  path: string;
+  previousPath?: string;
+  /** Lines added plus lines removed. */
+  changes: number;
 }
 
 export interface CICheck {
@@ -136,6 +145,8 @@ export interface GitPlatform {
   findPullRequestsByHeadPrefix(ri: RepoIdentifier, prefix: string): Promise<PullRequest[]>;
   getCIChecks(ri: RepoIdentifier, commitSha: string): Promise<CICheck[]>;
   getReviews(ri: RepoIdentifier, prNumber: number): Promise<Review[]>;
+  /** The files a PR changes, up to the first 100. */
+  listPullRequestFiles?(ri: RepoIdentifier, prNumber: number): Promise<PullRequestFile[]>;
   getInlineComments(ri: RepoIdentifier, prNumber: number): Promise<InlineComment[]>;
   getIssueComments(ri: RepoIdentifier, issueOrPrNumber: number): Promise<IssueComment[]>;
   /** One issue by number (on GitHub a PR answers here too, `isPullRequest`). Platforms without issues leave it out. */
@@ -164,6 +175,12 @@ export interface GitPlatform {
     },
   ): Promise<{ url: string }>;
   requestReviewers?(ri: RepoIdentifier, prNumber: number, reviewers: string[]): Promise<void>;
+  enableAutoMerge?(
+    ri: RepoIdentifier,
+    prNumber: number,
+    method: "merge" | "squash" | "rebase",
+    expectedHeadSha: string,
+  ): Promise<void>;
   replyToInlineComment?(
     ri: RepoIdentifier,
     prNumber: number,

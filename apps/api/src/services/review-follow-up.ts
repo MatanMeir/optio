@@ -13,6 +13,9 @@ const MAX_REVIEW_FIX_ROUNDS = parseIntEnv("OPTIO_REVIEW_FIX_ROUNDS", 2);
 interface ReviewVerdict {
   verdict: string;
   summary?: string;
+  findings?: number;
+  uiOnly?: boolean;
+  uiOnlyReason?: string;
   fileComments?: { path?: string; line?: number; side?: string; body?: string }[];
 }
 
@@ -21,7 +24,7 @@ type Task = NonNullable<Awaited<ReturnType<typeof taskService.getTask>>>;
 const verdictOf = (task: { metadata: unknown }) =>
   (task.metadata as { reviewVerdict?: ReviewVerdict } | null)?.reviewVerdict;
 
-export const requestsChanges = (task: { metadata: unknown }) =>
+const requestsChanges = (task: { metadata: unknown }) =>
   verdictOf(task)?.verdict === "request_changes";
 
 /** Keeps the verdict a review subtask wrote to its draft file on the subtask. */
@@ -42,6 +45,17 @@ function reviewsOf(parentTaskId: string) {
     .from(tasks)
     .where(and(eq(tasks.parentTaskId, parentTaskId), eq(tasks.taskType, "review")))
     .orderBy(asc(tasks.createdAt));
+}
+
+/** The task's latest review: its state, the PR head it was launched on, and its verdict. */
+export async function latestReview(taskId: string) {
+  const latest = (await reviewsOf(taskId)).at(-1);
+  if (!latest) return null;
+  return {
+    state: latest.state,
+    reviewedSha: (latest.metadata as { reviewedSha?: string } | null)?.reviewedSha,
+    verdict: verdictOf(latest),
+  };
 }
 
 function findingLines(verdict: ReviewVerdict): string[] {

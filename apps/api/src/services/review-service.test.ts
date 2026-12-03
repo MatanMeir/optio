@@ -51,6 +51,12 @@ vi.mock("./subtask-service.js", () => ({
   queueSubtask: (...args: any[]) => mockQueueSubtask(...args),
 }));
 
+const mockGetPlatform = vi.fn().mockRejectedValue(new Error("no git platform in tests"));
+
+vi.mock("./git-token-service.js", () => ({
+  getGitPlatformForRepo: (...args: any[]) => mockGetPlatform(...args),
+}));
+
 // optioSettingsService is read through the resolver to surface workspace-level
 // defaults. Stub it out so the resolver only sees per-repo data in these tests.
 vi.mock("./optio-settings-service.js", () => ({
@@ -259,5 +265,35 @@ describe("launchReview", () => {
     expect(taskFileContent).toContain("Write unit tests for module Z");
     expect(taskFileContent).toContain("#99");
     expect(taskFileContent).toContain("optio/task-task-3");
+  });
+
+  it("records the PR head it reviews on the review subtask", async () => {
+    mockGetTask.mockResolvedValueOnce({
+      id: "task-4",
+      title: "Tweak copy",
+      prompt: "Change the button label",
+      prUrl: "https://github.com/org/repo/pull/7",
+      repoUrl: "https://github.com/org/repo",
+    });
+    vi.mocked(db.select().from(undefined as any).where as any)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    mockGetPlatform.mockResolvedValueOnce({
+      platform: {
+        getPullRequest: vi.fn().mockResolvedValue({ headSha: "head-7", body: "" }),
+        getReviews: vi.fn().mockResolvedValue([]),
+        getIssueComments: vi.fn().mockResolvedValue([]),
+        getInlineComments: vi.fn().mockResolvedValue([]),
+      },
+      ri: {},
+    });
+    mockCreateSubtask.mockResolvedValueOnce({ id: "review-4" });
+    mockTransitionTask.mockResolvedValueOnce({ id: "review-4" });
+
+    await launchReview("task-4");
+
+    expect(mockCreateSubtask).toHaveBeenCalledWith(
+      expect.objectContaining({ metadata: { reviewedSha: "head-7" } }),
+    );
   });
 });

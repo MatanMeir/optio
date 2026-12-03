@@ -5,6 +5,7 @@ import type {
   GitPlatform,
   RepoIdentifier,
   PullRequest,
+  PullRequestFile,
   CICheck,
   Review,
   InlineComment,
@@ -306,6 +307,18 @@ export class GitHubPlatform implements GitPlatform {
     }));
   }
 
+  async listPullRequestFiles(ri: RepoIdentifier, prNumber: number): Promise<PullRequestFile[]> {
+    const data = await this.fetchJson<any[]>(
+      this.url(ri, `/pulls/${prNumber}/files?per_page=100`),
+      { headers: this.headers() },
+    );
+    return data.map((f: any) => ({
+      path: f.filename,
+      ...(f.previous_filename ? { previousPath: f.previous_filename } : {}),
+      changes: f.changes ?? 0,
+    }));
+  }
+
   async getInlineComments(ri: RepoIdentifier, prNumber: number): Promise<InlineComment[]> {
     const data = await this.fetchJson<any[]>(
       this.url(ri, `/pulls/${prNumber}/comments?per_page=100`),
@@ -358,9 +371,11 @@ export class GitHubPlatform implements GitPlatform {
       event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
       body: string;
       comments?: { path: string; line?: number; side?: string; body: string }[];
+      commitId?: string;
     },
   ): Promise<{ url: string }> {
     const payload: any = { event: review.event, body: review.body };
+    if (review.commitId) payload.commit_id = review.commitId;
     if (review.comments?.length) {
       payload.comments = review.comments.map((c) => ({
         path: c.path,
@@ -383,6 +398,31 @@ export class GitHubPlatform implements GitPlatform {
       headers: this.headers(true),
       body: JSON.stringify({ reviewers }),
     });
+  }
+
+  async enableAutoMerge(
+    ri: RepoIdentifier,
+    prNumber: number,
+    method: "merge" | "squash" | "rebase",
+    expectedHeadSha: string,
+  ): Promise<void> {
+    const pr = await this.fetchJson<any>(this.url(ri, `/pulls/${prNumber}`), {
+      headers: this.headers(),
+    });
+    const res = await this.fetchJson<any>(`${ri.apiBaseUrl.replace(/\/v3\/?$/, "")}/graphql`, {
+      method: "POST",
+      headers: this.headers(true),
+      body: JSON.stringify({
+        query:
+          "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head}) { clientMutationId } }",
+        variables: { id: pr.node_id, method: method.toUpperCase(), head: expectedHeadSha },
+      }),
+    });
+    if (res.errors?.length) {
+      throw new Error(
+        `GitHub refused auto-merge: ${res.errors.map((e: any) => e.message).join("; ")}`,
+      );
+    }
   }
 
   async replyToInlineComment(
@@ -584,5 +624,6 @@ function mapPr(data: any): PullRequest {
     labels: (data.labels ?? []).map((l: any) => (typeof l === "string" ? l : (l.name ?? ""))),
     createdAt: data.created_at ?? "",
     updatedAt: data.updated_at ?? "",
+    autoMerge: data.auto_merge != null,
   };
 }

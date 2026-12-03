@@ -525,6 +525,12 @@ async function applyAutoMergePr(snapshot: WorldSnapshot): Promise<ExecuteOutcome
       }
     }
 
+    const approverToken = process.env.OPTIO_APPROVER_TOKEN;
+    if (platform.type === "github" && approverToken) {
+      const { approveForAutoMerge } = await import("./auto-merge-approval.js");
+      return await approveForAutoMerge(taskId, platform, ri, pr, approverToken);
+    }
+
     // The platform enforces this SHA atomically if another push races the
     // final read. Manual merges omit it and retain their existing behavior.
     await platform.mergePullRequest(ri, parsed.prNumber, "squash", headSha);

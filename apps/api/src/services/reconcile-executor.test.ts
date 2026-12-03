@@ -90,6 +90,11 @@ vi.mock("./workflow-service.js", () => ({
   transitionWorkflowRunCas: (...args: unknown[]) => mockTransitionWorkflowRunCas(...args),
 }));
 
+const mockApproveForAutoMerge = vi.fn();
+vi.mock("./auto-merge-approval.js", () => ({
+  approveForAutoMerge: (...args: unknown[]) => mockApproveForAutoMerge(...args),
+}));
+
 const mockEnqueueReconcile = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("./reconcile-queue.js", () => ({
@@ -636,6 +641,41 @@ describe("reconcile-executor", () => {
       expect(outcome.status).toBe("applied");
       expect(mockRedisSet).not.toHaveBeenCalled();
       expect(mockMergePR).toHaveBeenCalled();
+    });
+
+    it("approves instead of merging on GitHub when an approver token is set", async () => {
+      const platform = {
+        type: "github",
+        mergePullRequest: mockMergePR,
+        getPullRequest: mockReadPR,
+        getReviews: mockReadReviews,
+        getCIChecks: mockReadChecks,
+      };
+      mockGetPlatform.mockResolvedValue({ platform, ri: { owner: "acme", repo: "repo" } });
+      mockApproveForAutoMerge.mockResolvedValue({
+        status: "applied",
+        reason: "auto_merge_approved",
+      });
+      vi.stubEnv("OPTIO_APPROVER_TOKEN", "approver-token");
+      try {
+        const outcome = await executeAction(
+          { kind: "autoMergePr", reason: "auto_merge_ready" },
+          mergeSnapshot(),
+        );
+
+        expect(outcome).toEqual({ status: "applied", reason: "auto_merge_approved" });
+        expect(mockApproveForAutoMerge).toHaveBeenCalledWith(
+          "task-1",
+          platform,
+          { owner: "acme", repo: "repo" },
+          expect.objectContaining({ headSha: "checked-head" }),
+          "approver-token",
+        );
+        expect(mockMergePR).not.toHaveBeenCalled();
+        expect(mockTransitionTask).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it("merges and transitions to COMPLETED on success", async () => {

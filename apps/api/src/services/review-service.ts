@@ -26,12 +26,19 @@ async function fetchPrContext(
   ownerUserId: string | null,
   workspaceId: string | null,
 ): Promise<{
+  headSha: string;
   prDescription: string;
   existingReviews: string;
   prComments: string;
   inlineComments: string;
 }> {
-  const result = { prDescription: "", existingReviews: "", prComments: "", inlineComments: "" };
+  const result = {
+    headSha: "",
+    prDescription: "",
+    existingReviews: "",
+    prComments: "",
+    inlineComments: "",
+  };
   try {
     const { platform, ri } = await getGitPlatformForRepo(repoUrl, {
       userId: ownerUserId ?? undefined,
@@ -42,6 +49,7 @@ async function fetchPrContext(
     // Fetch PR description
     try {
       const prData = await platform.getPullRequest(ri, prNumber);
+      result.headSha = prData.headSha;
       result.prDescription = prData.body;
     } catch {}
 
@@ -113,7 +121,7 @@ export async function launchReview(parentTaskId: string): Promise<string> {
   });
 
   // Fetch PR context using platform abstraction
-  const prContextPromise = fetchPrContext(
+  const prContext = await fetchPrContext(
     parentTask.repoUrl,
     prNumber,
     parentTask.ownerUserId ?? null,
@@ -130,6 +138,7 @@ export async function launchReview(parentTaskId: string): Promise<string> {
     taskType: "review",
     blocksParent: true,
     agentType: review.agentType,
+    metadata: { reviewedSha: prContext.headSha },
   });
 
   const reviewTask = subtask;
@@ -161,8 +170,6 @@ export async function launchReview(parentTaskId: string): Promise<string> {
   });
 
   // Build review context file with enriched PR data
-  const prContext = await prContextPromise;
-
   const reviewContextParts = [
     `# Review Context`,
     ``,

@@ -39,7 +39,7 @@ vi.mock("@optio/ticket-providers", () => ({
 vi.mock("./task-service.js", () => ({
   createTask: vi.fn(),
   transitionTask: vi.fn(),
-  listTasks: vi.fn(),
+  ticketHasTask: vi.fn(async () => false),
 }));
 
 vi.mock("../workers/task-worker.js", () => ({
@@ -158,9 +158,6 @@ describe("ticket-sync-service", () => {
     };
     vi.mocked(getTicketProvider).mockReturnValue(mockProvider as any);
 
-    // No existing tasks
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
-
     vi.mocked(taskService.createTask).mockResolvedValue({
       id: "task-1",
       maxRetries: 3,
@@ -218,7 +215,6 @@ describe("ticket-sync-service", () => {
       addComment: vi.fn().mockResolvedValue(undefined),
     } as any);
 
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask).mockResolvedValue({ id: "task-1", maxRetries: 3 } as any);
 
     await syncAllTickets();
@@ -261,7 +257,6 @@ describe("ticket-sync-service", () => {
       addComment: vi.fn().mockResolvedValue(undefined),
     } as any);
 
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask).mockResolvedValue({ id: "task-2", maxRetries: 3 } as any);
 
     await syncAllTickets();
@@ -303,7 +298,6 @@ describe("ticket-sync-service", () => {
       fetchTicketComments: vi.fn().mockResolvedValue([]),
       addComment: vi.fn().mockResolvedValue(undefined),
     } as any);
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask).mockResolvedValue({ id: "task-3", maxRetries: 3 } as any);
 
     await syncAllTickets();
@@ -362,13 +356,14 @@ describe("ticket-sync-service", () => {
       addComment: vi.fn(),
     } as any);
 
-    // Existing task matches (must include repoUrl for repo-scoped dedup)
-    vi.mocked(taskService.listTasks).mockResolvedValue([
-      { ticketSource: "github", ticketExternalId: "123", repoUrl: "https://github.com/o/r" },
-    ] as any);
+    vi.mocked(taskService.ticketHasTask).mockResolvedValueOnce(true);
 
     const count = await syncAllTickets();
     expect(count).toBe(0);
+    expect(taskService.ticketHasTask).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "github", externalId: "123" }),
+      "https://github.com/o/r",
+    );
     expect(taskService.createTask).not.toHaveBeenCalled();
   });
 
@@ -399,7 +394,6 @@ describe("ticket-sync-service", () => {
       addComment: vi.fn(),
     } as any);
 
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask).mockResolvedValue({ id: "t-1", maxRetries: 3 } as any);
 
     await syncAllTickets();
@@ -439,7 +433,6 @@ describe("ticket-sync-service", () => {
       addComment: vi.fn(),
     } as any);
 
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask).mockResolvedValue({ id: "t-1", maxRetries: 3 } as any);
 
     await syncAllTickets();
@@ -476,8 +469,6 @@ describe("ticket-sync-service", () => {
       ]),
       addComment: vi.fn(),
     } as any);
-
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
 
     const count = await syncAllTickets();
     expect(count).toBe(0);
@@ -525,7 +516,6 @@ describe("ticket-sync-service", () => {
       addComment: vi.fn().mockRejectedValue(new Error("comment failed")),
     } as any);
 
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask).mockResolvedValue({ id: "t-1", maxRetries: 3 } as any);
 
     const count = await syncAllTickets();
@@ -559,7 +549,6 @@ describe("ticket-sync-service", () => {
       fetchTicketComments: vi.fn().mockResolvedValue([]),
       addComment: vi.fn().mockResolvedValue(undefined),
     } as any);
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask)
       .mockResolvedValueOnce({ id: "t-201", maxRetries: 3 } as any)
       .mockResolvedValueOnce({ id: "t-202", maxRetries: 3 } as any);
@@ -632,7 +621,6 @@ describe("ticket-sync-service", () => {
       addComment: vi.fn(),
     } as any);
 
-    vi.mocked(taskService.listTasks).mockResolvedValue([]);
     vi.mocked(taskService.createTask).mockResolvedValue({ id: "t-1", maxRetries: 3 } as any);
 
     await syncAllTickets();
@@ -913,7 +901,6 @@ describe("ticket-sync-service", () => {
       ]);
       const updates = mockDbUpdate();
       const provider = mockProviderWithTicket();
-      vi.mocked(taskService.listTasks).mockResolvedValue([]);
       vi.mocked(taskService.createTask).mockResolvedValue({ id: "t1", maxRetries: 2 } as any);
 
       const count = await syncAllTickets();
@@ -985,7 +972,6 @@ describe("ticket-sync-service", () => {
       ]);
       mockDbUpdate();
       const provider = mockProviderWithTicket();
-      vi.mocked(taskService.listTasks).mockResolvedValue([]);
       vi.mocked(taskService.createTask).mockResolvedValue({ id: "t1", maxRetries: 2 } as any);
 
       const count = await syncAllTickets();

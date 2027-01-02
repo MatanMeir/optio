@@ -292,17 +292,8 @@ export async function syncAllTickets(): Promise<number> {
         }
 
         const claimSource = ticket.source;
-        // Check if task already exists for this ticket (scoped by repo + issue number)
-        const existingTasks = await taskService.listTasks({ limit: 500 });
         const normalizedRepoUrl = normalizeRepoUrl(repoUrl);
-        const alreadyExists = existingTasks.some(
-          (t: any) =>
-            t.ticketSource === ticket.source &&
-            t.ticketExternalId === ticket.externalId &&
-            normalizeRepoUrl(t.repoUrl) === normalizedRepoUrl,
-        );
-
-        if (alreadyExists) continue;
+        if (await taskService.ticketHasTask(ticket, normalizedRepoUrl)) continue;
 
         // Claim the ticket for this repo before creating anything: two
         // sweeps that overlap (two API instances, or a slow sweep and the

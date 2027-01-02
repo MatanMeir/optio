@@ -27,6 +27,7 @@ import {
   getTask,
   getTaskEvents,
   submitTask,
+  ticketHasTask,
   transitionTask,
   tryTransitionTask,
   updateTaskResult,
@@ -325,6 +326,27 @@ describe("Redis event publication", () => {
     } finally {
       await sub.quit();
     }
+  });
+});
+
+describe("ticketHasTask", () => {
+  it("finds the ticket's task in the same repo only, however its URL is written", async () => {
+    const ticket = { source: "linear", externalId: `LIN-${uniq()}` };
+    const repo = `it-org/it-repo-${uniq()}`;
+    await insertTask({
+      ticketSource: ticket.source,
+      ticketExternalId: ticket.externalId,
+      repoUrl: `git@github.com:${repo}.git`,
+    });
+
+    expect(await ticketHasTask(ticket, `https://github.com/${repo}`)).toBe(true);
+    expect(await ticketHasTask(ticket, `https://github.com/${repo}-other`)).toBe(false);
+    expect(
+      await ticketHasTask({ ...ticket, externalId: "LIN-none" }, `https://github.com/${repo}`),
+    ).toBe(false);
+    expect(await ticketHasTask({ ...ticket, source: "github" }, `https://github.com/${repo}`)).toBe(
+      false,
+    );
   });
 });
 

@@ -267,6 +267,20 @@ export async function getTaskByPrUrl(prUrl: string) {
   return task ?? null;
 }
 
+export async function ticketHasTask(
+  ticket: { source: string; externalId: string },
+  repoUrl: string,
+): Promise<boolean> {
+  const ticketTasks = await db
+    .select({ repoUrl: tasks.repoUrl })
+    .from(tasks)
+    .where(
+      and(eq(tasks.ticketSource, ticket.source), eq(tasks.ticketExternalId, ticket.externalId)),
+    );
+  const wanted = normalizeRepoUrl(repoUrl);
+  return ticketTasks.some((task) => normalizeRepoUrl(task.repoUrl) === wanted);
+}
+
 export async function listTasks(opts?: {
   state?: string;
   limit?: number;

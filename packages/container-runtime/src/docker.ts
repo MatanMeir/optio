@@ -230,7 +230,11 @@ export class DockerContainerRuntime implements ContainerRuntime {
     } catch {
       // Container may already be stopped
     }
-    await container.remove({ force: true });
+    try {
+      await container.remove({ force: true });
+    } catch (err) {
+      if ((err as { statusCode?: number }).statusCode !== 404) throw err;
+    }
   }
 
   async ping(): Promise<boolean> {

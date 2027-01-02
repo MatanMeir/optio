@@ -450,6 +450,21 @@ describe("DockerContainerRuntime", () => {
       expect(mockContainer.stop).toHaveBeenCalled();
       expect(mockContainer.remove).toHaveBeenCalledWith({ force: true });
     });
+
+    it("succeeds when the container no longer exists", async () => {
+      const gone = Object.assign(new Error("no such container"), { statusCode: 404 });
+      mockContainer.stop.mockRejectedValueOnce(gone);
+      mockContainer.remove.mockRejectedValueOnce(gone);
+
+      await expect(new DockerContainerRuntime().destroy(handle)).resolves.toBeUndefined();
+    });
+
+    it("reports a container that could not be removed", async () => {
+      const failed = Object.assign(new Error("driver failed"), { statusCode: 500 });
+      mockContainer.remove.mockRejectedValueOnce(failed);
+
+      await expect(new DockerContainerRuntime().destroy(handle)).rejects.toBe(failed);
+    });
   });
 
   /* -------------------------------------------------------------- */
